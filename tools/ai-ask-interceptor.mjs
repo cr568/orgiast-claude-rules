@@ -21,6 +21,8 @@ import { loadAccountConfig, resolveLedgerDir, readLedger } from './lib/ai-accoun
 import { collectChatAccounts, scanAccountMail, accountFindings } from './lib/account-ledger-watch.mjs';
 import { collectToolStalls, detectToolStall, loadToolStallConfig, toolStallFindings } from './lib/tool-stall-watch.mjs';
 import { addItem } from './kim-inbox.mjs';
+import { checkActionClaims } from './lib/action-claim-check.mjs';
+import { defaultEvidenceDeps } from './lib/action-evidence.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
@@ -51,7 +53,7 @@ export function defaultDeps(config) {
     opList: async () => JSON.parse((await promisify(execFile)('op', ['item', 'list', '--categories', 'Login', '--format', 'json'], { timeout: 60_000, windowsHide: true })).stdout),
     llm: createLlmJudge(config.llmProvider, { llmCapPerHour: config.llmCapPerHour ?? 600 }),
     llm2: createLlmJudge(config.llm2Provider, { llmCapPerHour: config.llmCapPerHour ?? 600 }),
-    readApprovals: readHandoffApprovals, beeperSend, addInbox: addItem,
+    readApprovals: readHandoffApprovals, beeperSend, addInbox: addItem, evidence: defaultEvidenceDeps(),
   };
 }
 
@@ -143,6 +145,16 @@ export async function run(options = {}, injected) {
             quote: redactSecrets(text).slice(0, 200), kinds: result.kinds, need: result.need, service: redactSecrets(result.service),
             judges: judgeStatus(result.judges), routes: [], resolved: false, masked: '', vetoed: true, posted: false, reason: 'AIが見送り' });
         }
+        const actionFindings = await checkActionClaims(text, { at: new Date(messageTime(m)).toISOString(), deps: deps.evidence || defaultEvidenceDeps() });
+        for (const finding of actionFindings) {
+          counts.flagged++;
+          if (finding.recordOnly) counts.recordOnly++;
+          const row = { ts: now.toISOString(), chatID: chat.chatID, messageId: `${m.id}:${finding.kind}`, at: new Date(messageTime(m)).toISOString(),
+            quote: redactSecrets(text).slice(0, 200), kinds: [finding.kind], need: 'action', service: '',
+            judges: { regex: 'not_run', llm: 'not_run', llm2: 'not_run', decidedBy: 'hard' }, routes: [], resolved: false, masked: '', posted: false,
+            recordOnly: finding.recordOnly, claimSentence: finding.claim?.sentence, reason: finding.recordOnly ? '記録のみ（証跡照合 UNKNOWN）' : mode === 'shadow' ? 'shadow' : '承認記録なし' };
+          fresh.push(row); resolutions.set(row.messageId, { resolved: false, routes: [], masked: '' });
+        }
         saved.processed.push(String(m.id));
       }
       // 最終処理時刻は保存するが、次回は重複排除付きで30分重ねて遅着を拾う。
@@ -182,7 +194,7 @@ export async function run(options = {}, injected) {
       }
       const approvals = deps.readApprovals ? await deps.readApprovals(home) : [];
       const approved = mode === 'enforce' && scopedApproval(approvals, chat.chatID, config.approvalScope);
-      const postableFresh = fresh.filter(row => canPost(row) && !row.kinds.some(kind => ['UNSTORED_ACCOUNT', 'TOOL_STALL'].includes(kind)));
+      const postableFresh = fresh.filter(row => !row.recordOnly && canPost(row) && !row.kinds.some(kind => ['UNSTORED_ACCOUNT', 'TOOL_STALL'].includes(kind)));
       const accountDue = accounts.filter(({ event, row }) => {
         if (row.mailOnly && !accountConfig.mailEventsPost) return false;
         const last = event.posts.at(-1);

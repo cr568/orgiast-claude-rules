@@ -32,6 +32,7 @@ import { formatViolations, humanAskMode, loadRoutes, loadTickets, resolveTicketD
 import { TITLE, assertStandingScope, claimStandingAttempt, findChat } from './lahaina-standing-policy.mjs';
 import { readHandoffApprovals } from './lib/kim-ai-handoff-approval.mjs';
 import { buildReturnText, scopedApproval } from './lib/ai-ask-reply.mjs';
+import { stripEvidenceTags } from './lib/action-evidence.mjs';
 
 // ── レート制限 ───────────────────────────────────────────────────────
 
@@ -231,7 +232,7 @@ export async function beeperSend(options, { preSendCheck = checkBeeperReply, rea
       throw error;
     }
   }
-  text = stripHumanOnly(text).trim();
+  text = stripEvidenceTags(stripHumanOnly(text)).trim();
   if (!text) throw new Error('本文が空です');
   if (findSecretaryBookingUrls(text).length) throw Object.assign(new Error(SECRETARY_BOOKING_URL_REASON), { exitCode: 1 });
 

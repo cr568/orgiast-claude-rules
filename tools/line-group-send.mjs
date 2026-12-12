@@ -20,6 +20,7 @@ import { checkChannelReply, assertReplyCheck } from './lib/pre-send-reply-check.
 import { fetchHistory as fetchSendHistory } from './send-context-check.mjs';
 import { findSecretaryBookingUrls, SECRETARY_BOOKING_URL_REASON } from './lib/secretary-booking-url.mjs';
 import { formatViolations, humanAskMode, loadRoutes, loadTickets, resolveTicketDir, validateAsk } from './lib/human-ask.mjs';
+import { stripEvidenceTags } from './lib/action-evidence.mjs';
 import { APPROVAL_ID, hash, policyPath } from './lahaina-standing-policy.mjs';
 
 /** 任意の文字列を UUID v5 形式（SHA-256 ベース・決定論的）に変換する。同じ文字列→同じUUID。
@@ -117,7 +118,7 @@ export async function main(argv=process.argv.slice(2), deps={}) {
   const summary = await (await fetch(`https://api.line.me/v2/bot/group/${groupId}/summary`, { headers: L })).json();
   if (!summary.groupName) throw new Error(`bot がグループに参加していない: ${JSON.stringify(summary)}`);
   const rawText = o.textFile ? readFileSync(o.textFile, 'utf8').trim() : '';
-  const text = (await prepareTemaSend(rawText, { ...deps, to: groupId, channel: 'line', source: 'line-group-send', dryRun: o.dryRun })).trim();
+  let text = (await prepareTemaSend(rawText, { ...deps, to: groupId, channel: 'line', source: 'line-group-send', dryRun: o.dryRun })).trim();
   const validationText = stripHumanOnly(text).trim();
   let standing;
   if (o.standingDate) {
@@ -138,6 +139,7 @@ export async function main(argv=process.argv.slice(2), deps={}) {
   catch (error) { if (humanAskMode(gateEnv) !== 'warn') throw Object.assign(error, { code: 'HUMAN_ASK_BLOCKED' }); else askTickets = []; }
   const askResult = validateAsk({ text: validationText, chatID: groupId, tickets: askTickets, routesConfig: deps.routesConfig || loadRoutes(), now: deps.now || new Date(), env: gateEnv, standing });
   if (askResult.decision === 'block') throw Object.assign(new Error(formatViolations(askResult)), { code: 'HUMAN_ASK_BLOCKED', result: askResult });
+  text = stripEvidenceTags(text);
   assertSendableText(text);
   console.log(`送信先: ${summary.groupName} (${groupId}) / 本文 ${text.length} 字 / 画像 ${o.images.length} 枚`);
   if (o.dryRun) { console.log('[dry-run] 送信しない'); return; }

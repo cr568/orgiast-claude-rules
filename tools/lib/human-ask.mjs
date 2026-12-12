@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isInternalBeeperChat } from './internal-senders.mjs';
 import { activeRequestText, selfExecutableAction } from './ai-executable-actions.mjs';
+import { detectClaims } from './action-claim.mjs';
+import { parseEvidenceTags } from './action-evidence.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DEFAULT_CONFIG = path.join(ROOT, 'config', 'human-ask-routes.json');
@@ -114,16 +116,31 @@ export function humanAskMode(env = process.env) {
   return 'enforce';
 }
 
-export function validateAsk({ text, chatID, tickets = [], routesConfig = loadRoutes(), now = new Date(), env = process.env, home, isInternalChat = isInternalBeeperChat, standing } = {}) {
+export function unbackedClaimMode(env = process.env, now = new Date()) {
+  if (['off', 'warn', 'block'].includes(env.UNBACKED_CLAIM_GATE)) return env.UNBACKED_CLAIM_GATE;
+  return new Date(now).getTime() < Date.parse('2026-12-19T21:00:00+09:00') ? 'warn' : 'block';
+}
+
+export function validateAsk({ text, chatID, tickets = [], routesConfig = loadRoutes(), now = new Date(), env = process.env, home, isInternalChat = isInternalBeeperChat, standing, evidence = [] } = {}) {
   const asks = detectAsks(text);
   const mode = humanAskMode(env);
-  if (mode === 'off') return { decision: 'pass', asks, violations: [] };
-  if (!asks.hard.length || (routesConfig.aiChats || []).includes(chatID)) return { decision: 'pass', asks, violations: [] };
+  const claimMode = unbackedClaimMode(env, now);
+  const claimed = detectClaims(text, { outbound: true }).claims.filter(claim => claim.targets.length);
+  const declared = [...parseEvidenceTags(text), ...(evidence || []).filter(Boolean).map(raw => ({ raw }))];
+  const claimFindings = claimMode !== 'off' && claimed.length && !declared.length
+    ? [violation('UNBACKED_CLAIM', '進行形・完了形の作業には [証跡: order-<PC>#<指示ID>] または [証跡: beeper#<id>] を付ける。', { sentence: claimed[0].sentence })] : [];
+  const claimViolations = claimMode === 'block' ? claimFindings : [];
+  const warnings = claimMode === 'warn' ? claimFindings : [];
+  if (mode === 'off') {
+    if (!claimViolations.length) return { decision: 'pass', warned: warnings.length > 0, warnings, asks, violations: [] };
+    return { decision: 'block', asks, violations: claimViolations };
+  }
+  if ((!asks.hard.length || (routesConfig.aiChats || []).includes(chatID)) && !claimViolations.length) return { decision: 'pass', warned: warnings.length > 0, warnings, asks, violations: [] };
   const bodySha256 = createHash('sha256').update(String(text ?? '')).digest('hex');
   if (standing?.id && standing.approvedBy === 'kim' && standing.bodySha256 === bodySha256) {
     return { decision: 'pass', asks, violations: [], standing: standing.id };
   }
-  const violations = [];
+  const violations = [...claimViolations];
   const used = new Map();
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
   const maxAgeMs = Number(routesConfig.ticketMaxAgeHours ?? 24) * 3_600_000;
@@ -193,8 +210,8 @@ export function validateAsk({ text, chatID, tickets = [], routesConfig = loadRou
     }
   }
   const blocked = violations.length > 0;
-  if (blocked && mode === 'warn') return { decision: 'pass', warned: true, asks, violations };
-  return { decision: blocked ? 'block' : 'pass', asks, violations };
+  if (blocked && mode === 'warn') return { decision: 'pass', warned: true, warnings: [...warnings, ...violations], asks, violations };
+  return { decision: blocked ? 'block' : 'pass', warned: warnings.length > 0, warnings, asks, violations };
 }
 
 export function formatViolations(result) {

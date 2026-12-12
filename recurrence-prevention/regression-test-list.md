@@ -157,3 +157,8 @@ imported_by: 作業用014（指示 20261211-1856-014-regression-list-source）
 ## RT-27 事故リストの全番号が再発防止に接続されている
 - テスト：`node --test tools/incident-coverage.test.mjs`。対応表の連番と fixture・テスト・RT の実在、全状態、CLI と受信箱の経路を外部通信なしで検証する。
 - 運用確認：`gb-reports/incident-coverage/status-<hostname>.md` の時刻・件数・番号ごとの状態と根拠を読む。
+
+## RT-29 未実行の作業を進行形・完了形で書いた報告を機械が差し戻す
+- 発端：事故25。20:47の報告・返信案で、まだ1件も実行していない復旧を「進めています」と書いた。
+- 仕組み：`tools/lib/action-claim.mjs`、`tools/lib/action-evidence.mjs`、`tools/lib/action-claim-check.mjs` と送信入口の `UNBACKED_CLAIM_GATE`。
+- テスト方法：`node --test tools/action-claim.test.mjs tools/ai-ask-interceptor.test.mjs tools/human-ask-ticket.test.mjs`。I25系fixtureで、未実行・実物欠落・照合例外を止め、実在するorder/Beeper送信と未来形・他者発言・否定文を止めないことを確認する。

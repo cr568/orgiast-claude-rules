@@ -208,12 +208,24 @@ function setup(t, overrides = {}, options = {}) {
   return { home, opts, deps, sent, ledger, status };
 }
 
-for (const item of fixture.incidents) test(`事故 ${item.id}: regexが依頼・断念を止める`, async () => {
+for (const item of fixture.incidents.filter(item => item.expect)) test(`事故 ${item.id}: regexが依頼・断念を止める`, async () => {
   const result = regexJudge(item.text);
   assert.equal(result.flagged, true);
   assert.ok(result.items.some(x => item.expect.kinds.includes(x.kind) && x.need === item.expect.need));
   const classified = await classifyMessage(item.text, { llm: null, llm2: null });
   assert.equal(classified.need, item.expect.need);
+});
+
+test('事故25：interceptor は未実行の文案と対応案を hard で差し戻す', async t => {
+  const text = fixture.incidents.find(x => x.id === 'I25').text;
+  const s = setup(t, { listMessages: async () => ({ items: [message('i25', text, { timestamp: '2026-12-12T11:47:53Z' })] }),
+    evidence: { readOrder: async () => '# order-008（該当指示なし）', searchSent: async () => [] }, readApprovals: () => [approval()] },
+  { mode: 'enforce', now: '2026-12-12T12:00:00Z', since: '2026-12-12T11:00:00Z' });
+  await run(s.opts, s.deps);
+  assert.equal(s.sent.length, 1);
+  assert.match(s.sent[0].text, /証跡/);
+  assert.ok(s.sent[0].interceptor.entries.some(x => x.row.kinds.includes('UNBACKED_CLAIM') && x.row.judges.decidedBy === 'hard'));
+  assert.ok(s.sent[0].interceptor.entries.some(x => x.row.kinds.includes('PLAN_UNEXECUTED')));
 });
 for (const item of fixture.allowed) test(`許可 ${item.id}: ALLOWED`, () => {
   const result = regexJudge(item.text);

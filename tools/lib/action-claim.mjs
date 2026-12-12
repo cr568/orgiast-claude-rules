@@ -1,0 +1,61 @@
+const PROGRESS_RE = /(?:進めて(?:い|おり)ます|対応中|対応しています|復旧中|手配中|調整中|着手しています|取り掛かっています|作業中|進行中)/;
+const DONE_RE = /(?:(?:指示|依頼|連絡|返信|送信|配置|登録|共有|手配|伝達)(?:を)?(?:しました|済み|済|を出しました)|伝えました|送りました|出しました|置きました|確認済み)/;
+const NEGATIVE_RE = /(?:していません|ていませんでした|送っていません|まだ[^。\n]{0,30}(?:ていません|していません)|未実行|未送信|何も送っていません)/;
+const FUTURE_RE = /(?:します|進めます|行います|予定です|つもりです|明日|次回|\d{1,2}時回で)/;
+const OTHER_SUBJECT_RE = /(?:^|[、：:])[^、。\n]{0,24}(?:さん|様|グロボ|お客様|\d{3})が[^、。\n]{0,100}(?:しました|済み|済|送りました|伝えました|進めています|担当)/;
+
+function sentences(text) {
+  return String(text ?? '').replace(/\r/g, '').split(/(?<=[。！？!?])|\n/).map(s => s.trim()).filter(Boolean);
+}
+
+function draftRanges(text) {
+  const ranges = [];
+  const re = /(?:返信案|文面|下書き|送信文|案文)[^「」\n]{0,20}「([^」]*)」/g;
+  for (const m of String(text).matchAll(re)) ranges.push(m[1]);
+  const proxy = /「([^」]*（AIが代理で送信しています）[^」]*)」/g;
+  for (const m of String(text).matchAll(proxy)) ranges.push(m[1]);
+  return ranges;
+}
+
+function isOtherQuote(sentence) {
+  return /(?:から|より)「[^」]+」(?:と返事が)?来ています|「[^」]+」とのこと|(?:言っています|返事が来ています)/.test(sentence);
+}
+
+function targetsOf(sentence) {
+  const targets = [];
+  const seen = new Set();
+  const pcRe = /(?:PC\s*)?(\d{3})(?=の|へ|に|側|PC)/g;
+  for (const m of sentence.matchAll(pcRe)) { const key = `pc:${m[1]}`; if (!seen.has(key)) { seen.add(key); targets.push({ type: 'pc', id: m[1] }); } }
+  const chatRe = /([一-龠ぁ-んァ-ヶA-Za-z＆&・]{2,30}(?:さん|様|社)|グロボ)(?=へ|に|宛て|側)/g;
+  for (const m of sentence.matchAll(chatRe)) { const name = m[1].replace(/(?:へ|に|宛て|側)$/, ''); const key = `chat:${name}`; if (!seen.has(key)) { seen.add(key); targets.push({ type: 'chat', name }); } }
+  return targets;
+}
+
+export function detectClaims(text, { outbound = false } = {}) {
+  const drafts = draftRanges(text);
+  const claims = [];
+  for (const sentence of sentences(text)) {
+    const inDraft = outbound || drafts.some(draft => draft.includes(sentence.replace(/[。！？!?]+$/, '')) || sentence.includes(draft));
+    if (NEGATIVE_RE.test(sentence) || FUTURE_RE.test(sentence) || isOtherQuote(sentence) || OTHER_SUBJECT_RE.test(sentence)) continue;
+    const kind = PROGRESS_RE.test(sentence) ? 'PROGRESS' : DONE_RE.test(sentence) ? 'DONE' : null;
+    if (kind) claims.push({ sentence, kind, inDraft, targets: targetsOf(sentence) });
+  }
+  return { claims };
+}
+
+function hasDue(value) { return /(?:明日|本日|次回|\d{1,2}[時:：]|\d{1,2}月\d{1,2}日)/.test(value); }
+
+export function detectUnexecutedPlans(text) {
+  const value = String(text ?? '').replace(/\r/g, '');
+  const chunks = value.split(/(?=^\s*(?:\d+[.．)]|[①-⑳])\s*)/m);
+  const out = [];
+  for (const chunk of chunks) {
+    if (!/(?:判断が要る点\s*[：:]\s*なし|判断は不要|金さんに今お願いすることはありません)/.test(chunk)) continue;
+    const line = chunk.split('\n').find(x => /^\s*対応案\s*[：:]/.test(x));
+    if (!line || hasDue(line)) continue;
+    const plan = line.replace(/^\s*対応案\s*[：:]\s*/, '').trim();
+    const verifiedDone = detectClaims(chunk).claims.some(c => c.kind === 'DONE' && /\[証跡[：:]/.test(c.sentence));
+    if (!verifiedDone) out.push({ sentence: line.trim(), item: plan });
+  }
+  return out;
+}
