@@ -201,6 +201,12 @@ node tools/codex-do.mjs --prompt-file <指示> --cwd <対象> で実装を依頼
 
 ONBOARDING §1.20 に従い、絶対パス、`git -C <dir>`、`npm --prefix <dir>`、またはツールの `--cwd` を使う。
 
+## vercel-deploy-target-guard
+
+- 正しい作業ディレクトリへ移動して、対象アプリのディレクトリから実行する。
+- `.vercel/project.json` のリンク先が誤っている場合は、`vercel link --project <名>` で正しい Vercel プロジェクトへリンクし直す。
+- Git リポジトリ名と Vercel プロジェクト名が異なる正当な構成は、`config/vercel-project-bindings.json` に正しい対応を追記する。
+
 ## shared-worktree-git-guard
 
 - `git add <自分のパス>` → `git commit -F <msg> -- <自分のパス>` で自分の変更を確定する。
@@ -450,3 +456,15 @@ claude.ai の「組織の指示」は3,000字上限。組織指示への追記�
 原因: 他レーンの連鎖出力・古い監視表示だけで停止や入金を断定した。
 直し方: `node tools/lane-doctor.mjs --probe`（個別は `--provider codex`）を実行し、lane-health.json の probedAt / viaChain=false / probeResult と一致する30分以内の `[LANE-PROBE: lane=codex at=<ISO時刻> direct=yes result=fail evidence=exit 1]` を本文に添える。全レーン停止には全対象の証拠が必要。実測不能は未確認と書く。Codex の単体確認は `CODEX_DO_CHEAP_FIRST=0 node tools/codex-do.mjs "Reply PONG" --kind implement --no-fallback`。稼働中の安いAIに直接渡し直し作業を続ける。引用行・コードは対象外、同一セッションのブロックは3回まで。
 配布: register-hooks の共通 stop-gate-runner、setup-manifest の実体検査、onboarding-sync の tools 再帰配布、gate-rollout-manifest の全席即時 deny。settings.json の直接編集は不要。
+
+## gemini-api-budget-gate
+
+Gemini API の予算停止中は `node tools/llm-ask.mjs --provider openrouter ...` を代替経路として使う。`gemini-api` の `--dry-run`、`--help`、`whoami`、`version`、`models` は予算停止中も常に実行できる。予算判断が必要な場合は kim-inbox へ送る。
+
+## tema-check-gate
+
+本文の依頼をAIで実行できるか調べ、できる作業は済ませる。本人作業だけが残る場合は候補2案・選択理由・手順数・読む量・追加連絡・所在/期限/順番・AI代行の可否を `[TEMA-CHECK]` に記録する。`node tools/tema-check.mjs --file <下書き> --kind send --save` を実行して合格を確かめる。人にしかできない依頼には根拠付き `[HUMAN-ONLY: 理由]` を付ける。記録は本文に紐付けて保存され、送信経路がタグを除去する。本文を直したら同じコマンドで検証・保存し直す。
+
+## progress-handoff-check
+
+停止理由・再開確認時刻・代替経路をkim-inboxと最終メッセージへ。決定済み社内連絡は整合性チェック後に送信・読み戻し。明示的送信禁止時は本文案をREPORTに残す。別アカウントの担当PCへ委譲可能なら即時実行し、再開確認はリセットより遅らせない。

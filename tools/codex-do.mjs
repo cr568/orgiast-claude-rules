@@ -4,6 +4,8 @@
 // --lane sol|astra|auto / --model astra|sol|<slug> / --effort で指定する。
 // 先頭40行の <!-- lane: astra --> でも指定可。Astra 上限時は Sol へ退避する。
 import { disabledLanes } from './lib/lane-disabled.mjs';
+import { hasModelWarning, isLaneIncompatible, modelWarningRemainder } from './lib/lane-incompatible.mjs';
+export { isLaneIncompatible } from './lib/lane-incompatible.mjs';
 import { GATEWAY_MODELS, OPENROUTER_BASE } from './provider-routing.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,8 +20,9 @@ import { classifyTaskKind, CODEX_KINDS, TASK_KINDS } from './lib/task-kind.mjs';
 import { isCursorLongTimeoutKind, shouldPreferCursorAgent } from './lib/cursor-default-lane.mjs';
 import { isCursorUsageHalted } from './lib/cursor-usage-pace.mjs';
 import { syncWslCodexAuth } from './lib/codex-wsl-auth-sync.mjs';
-import { EX_TEMPFAIL, budgetSummary, claudeFile, decideCodexGate, deferredPayload, isUsageLimitText, parseUsageLimitUntil, providerLimitedUntil, writeCodexCooldownFile } from './lib/executor-gate.mjs';
-import { applyCandidateHealth, coolingBackendNames, deprioritizeUnreliableBackends, readFallbackBackendHistory, recordFallbackBackendOutcome, skipCoolingBackends } from './fallback-backend-health.mjs';
+import { EX_TEMPFAIL, claudeFile, decideCodexGate, deferredPayload, isUsageLimitText, parseUsageLimitUntil, providerLimitedUntil, writeCodexCooldownFile } from './lib/executor-gate.mjs';
+import { applyCandidateHealth, coolingBackendNames, deprioritizeRecentFailures, deprioritizeUnreliableBackends, fallbackBackendFailureDomain, readFallbackBackendHistory, recordFallbackBackendOutcome, skipCoolingBackends } from './fallback-backend-health.mjs';
+export { fallbackBackendFailureDomain };
 import { readGeminiBudgetStatus } from './gemini-budget-guard.mjs';
 import { acquireLock } from './lib/progress-file-lock.mjs';
 import { scanDiffForClaudeApi } from './app-llm-cost-gate.mjs';
@@ -31,6 +34,78 @@ const GEMINI_CWD_GUARD = '\n作業ディレクトリ(cwd)の中だけで作業�
 
 const ASTRA = 'gpt-6-astra';
 const SOL = 'gpt-5.6-sol';
+export const CHEAP_LANE_PROTECTED_FILES = ['next-session.md', 'MEMORY.md', 'CLAUDE.md'];
+
+export function mentionsProtectedFile(text, protectedFiles = CHEAP_LANE_PROTECTED_FILES) {
+  const source = String(text ?? '').toLowerCase();
+  return protectedFiles.some((name) => source.includes(String(name).toLowerCase()));
+}
+
+export function hasExplicitShrinkIntent(text) {
+  return /削除|全文(?:置換|書き換え)|truncate|切り詰め|縮小|大幅に短く/i.test(String(text ?? ''));
+}
+
+function expandMentionedPath(raw, { home }) {
+  const value = String(raw || '').replace(/^["'`]|["'`,;:)]$/g, '');
+  if (!value) return '';
+  if (value === '~') return home;
+  if (/^~[\\/]/.test(value)) return path.resolve(home, value.slice(2));
+  if (/^[A-Za-z]:[\\/]/.test(value) || path.posix.isAbsolute(value)) return path.resolve(value);
+  return '';
+}
+
+export function findShrinkGuardFiles(instruction, { cwd, home = os.homedir(), existsImpl = fs.existsSync, statImpl = fs.statSync, readdirImpl = fs.readdirSync } = {}) {
+  const text = String(instruction ?? '');
+  const candidates = new Set();
+  for (const match of text.matchAll(/["'`]([^"'`]+)["'`]/g)) {
+    const resolved = expandMentionedPath(match[1], { home });
+    if (resolved) candidates.add(resolved);
+  }
+  for (const match of text.matchAll(/(?:~[\\/]|[A-Za-z]:[\\/]|\/(?!\/))[^\s"'`<>|]+/g)) {
+    const resolved = expandMentionedPath(match[0], { home });
+    if (resolved) candidates.add(resolved);
+  }
+  try {
+    for (const entry of readdirImpl(cwd, { withFileTypes: true })) {
+      if (entry.isFile() && text.toLowerCase().includes(entry.name.toLowerCase())) candidates.add(path.join(cwd, entry.name));
+    }
+  } catch {}
+  return [...candidates].filter((file) => {
+    try { return existsImpl(file) && statImpl(file).isFile(); } catch { return false; }
+  });
+}
+
+const lineCount = (buffer) => buffer.length === 0 ? 0 : buffer.toString('utf8').split(/\r?\n/).length;
+
+export function snapshotShrinkGuardFiles(instruction, options = {}) {
+  return findShrinkGuardFiles(instruction, options).map((file) => {
+    const content = fs.readFileSync(file);
+    return { file, content, bytes: content.length, lines: lineCount(content) };
+  });
+}
+
+export function restoreShrunkFiles(snapshots, { allowShrink = false, readFileImpl = fs.readFileSync, writeFileImpl = fs.writeFileSync } = {}) {
+  if (allowShrink) return [];
+  const restored = [];
+  for (const before of snapshots || []) {
+    let after;
+    try { after = readFileImpl(before.file); } catch { after = Buffer.alloc(0); }
+    const afterBytes = after.length;
+    const afterLines = lineCount(after);
+    if (!(before.bytes > 0 && afterBytes < before.bytes * 0.6) && !(before.lines > 0 && afterLines < before.lines * 0.6)) continue;
+    writeFileImpl(before.file, before.content);
+    restored.push({ file: before.file, beforeLines: before.lines, afterLines, beforeBytes: before.bytes, afterBytes });
+  }
+  return restored;
+}
+
+// argv の --help だけでなく、指示本文（--prompt-file や前後空白付き argv）が
+// ヘルプ要求だけのときもエージェントを起動しない（2026-11-27 実害: cursor-agent が起動）。
+export function isHelpInstruction(text) {
+  const trimmed = String(text ?? '').trim();
+  return trimmed === '--help' || trimmed === '-h';
+}
+
 export function normalizeCodexModel(model) {
   return model === 'astra' ? ASTRA : model === 'sol' ? SOL : model;
 }
@@ -285,6 +360,27 @@ export function detectQuotaLimit(stdout, stderr, exitStatus = null, promptText =
   return { matched: false };
 }
 
+// 出力ゼロの原因を分類する。ステータスコードと stderr の既知文言から理由を返す。
+// 返り値: 'auth_expired' | 'usage_limit' | 'launch_failed' | 'empty_output'
+// delegation-health の emptyOutputReason（provider:codex 向け）とは異なり、cheap-code/
+// fallback の出力(exit status + stderr のみ、launched 情報無し)から最小の語彙で分類する。
+export function classifyEmptyOutput(output, stderr, exitStatus) {
+  const combined = normalizeQuotes(`${output || ''}\n${stderr || ''}`);
+  const status = Number(exitStatus);
+  // 終了コード 0 かつ出力空 → 純粋な empty_output
+  if (Number.isFinite(status) && status === 0 && !String(output || '').trim()) return 'empty_output';
+  // WSL 起動失敗（Codex が WSL ディストリを見つけられないなど）→ launch_failed
+  if (/(?:WSL ディストリが見つかりません|failed to connect to websocket|ENOENT|command not found|wsl.*not found)/i.test(combined)) return 'launch_failed';
+  // 認証失効 → auth_expired
+  if (/(?:401\s+Unauthorized|Missing bearer or basic auth|Not logged in|Please run.*codex login|invalid_api_key|Failed to refresh token|log out and sign in|or basic authentication in header)/i.test(combined)) return 'auth_expired';
+  // 利用上限到達 → usage_limit
+  if (/(?:You(?:[''']ve| have) hit your usage limit|Usage limit (?:reached|exceeded)|your usage limit.*Upgrade to Pro|Upgrade to Pro \(https:\/\/chatgpt\.com|429.*rate.*limit|Rate limit (?:reached|exceeded))/i.test(combined)) return 'usage_limit';
+  // モデル認証不整合（ChatGPT アカウントで sol/astra）→ auth_expired ではなく起動失敗に近いが、
+  // 「認証構成の誤り」として auth_expired に含める（delegation-health の model_auth_mismatch 相当）。
+  if (/is not supported when using codex with a chatgpt account/i.test(combined)) return 'auth_expired';
+  return 'empty_output';
+}
+
 // Codex の認証失敗。再試行しても直らないので、出力ゼロ再試行を飛ばして代替バックエンドへ回す。
 // 2026-10-17 実測: codex CLI 更新後に未ログインのまま `401 Unauthorized` /
 // `Missing bearer or basic authentication` で exit 1 になり、フォールバック条件
@@ -388,8 +484,15 @@ export function snapshotWorkingTree(cwd, spawnImpl = spawnSync) {
 // なり、空diff→codex の不要な astra 昇格→gemini fallback まで走って failure として台帳に残る
 // (2026-10-19 実測: fallback の直近3件中2件が kind:verify の空diff)。kind を優先する。
 const EDIT_HINT = /実装|作って|修正|直して|追加して|リファクタ|refactor|fix|implement/i;
+// 読み取り専用の明示がある指示は、本文に「修正」等の EDIT_HINT 語があっても編集要求とみなさない。
+// 実害 2026-11-25: 「コード変更は禁止」「修正が入る予定の箇所を列挙」が wantedEdit=true になり
+// 空diff→安いレーン連鎖になった。
+const READ_ONLY_HINT = /読み取り調査|読み取り専用|読み取りのみ|コード変更.{0,10}禁止|コードを変更しない|変更禁止|ファイルを変更しない|編集禁止|read[\s-]?only|do not modify|don'?t modify|no code changes/i;
 export function wantsEdit(kind, instruction, review = false) {
-  return kind === 'implement' && !review && EDIT_HINT.test(String(instruction || ''));
+  if (kind !== 'implement' || review) return false;
+  const text = String(instruction || '');
+  if (READ_ONLY_HINT.test(text)) return false;
+  return EDIT_HINT.test(text);
 }
 
 // cheap-first: 「安いAIを先に使う」モードが有効か判定する。
@@ -504,7 +607,14 @@ export function cheapFirstFailureReason({ kind, result, treeChanged, irreversibl
   const warned = hasModelWarning(combined);
   const output = warned ? modelWarningRemainder(result.output, result.stderr) : String(result.output || '');
   if (/unrecognized_model/i.test(warned ? output : combined)) return 'unrecognized_model';
-  if (!output.trim()) return 'empty_output';
+  if (!output.trim()) {
+    // 出力ゼロの原因をステータスコードと stderr から分類する。
+    // 分類しないと auth_failed / usage_limit / launch_failed が全て
+    // empty_output に埋もれて delegation-health の診断精度が下がる。
+    const classified = classifyEmptyOutput(result.output, result.stderr, result.status);
+    if (classified !== 'empty_output') return classified;
+    return 'empty_output';
+  }
   // Replacement characters, invalid controls and common UTF-8-as-Latin-1 sequences.
   if (/[\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F]/u.test(output)
     || /(?:Ã.|Â.|â[\u0080-\u00BF€]|ðŸ){2,}/u.test(output)) return 'garbled_output';
@@ -644,22 +754,34 @@ export function fallbackBackendTimeoutSecs(timeoutSeconds, env = process.env) {
 // 成功の 0.9%（34/3623件）しか切らず、timeout 1回あたりの廃棄を 50 秒削減する。
 // 2026-11-11 再調整: chain 実測（223件の chain 試行中成功46件/p95=524秒）より
 // cheap-code:deepseek を 500→400 秒に引き下げ。100秒/件の廃棄削減。
-// chain 上限を 700 秒から 600 秒に収める。
-// 2026-11-18 再調整: executor-usage.jsonl（2026-11-01以降）で deepseek 系 implement
-// 成功 722 件の p95=54 秒・p99=384 秒・最大 597 秒。1200 だと 900 秒 timeout 時の
-// 待機ロス（fallback_chain_timeout 経由）が 300 秒/件になる。720 秒で観測済み成功を
-// 1件も切らず、timeout 1回あたりの廃棄を約 180 秒減らす。
+// 2026-11-28 再調整: delegation-health 実測 2件/361秒の廃棄に基づき 400→200 秒に引き下げ。
+// gemini-cli と同じ 200 秒上限に統一。chain 上限を 600 秒から 400 秒に収める。
 export function backendSpecificTimeoutSecs(backendName, env = process.env, { kind } = {}) {
   if (backendName === 'gemini-cli') {
     const raw = Number(env.CODEX_DO_GEMINI_TIMEOUT_SECS);
     if (Number.isFinite(raw) && raw > 0) return raw;
-    return kind === 'implement' ? 1200 : 200;
+    return kind === 'implement' ? 180 : 200;
   }
   // cheap-code:deepseek と qwen 直結の deepseek は同じ upstream（OpenRouter の deepseek model）なので同一扱い。
   if (backendName === 'cheap-code:deepseek' || backendName === 'deepseek') {
     const raw = Number(env.CODEX_DO_DEEPSEEK_TIMEOUT_SECS);
     if (Number.isFinite(raw) && raw > 0) return raw;
-    return kind === 'implement' ? 720 : 400;
+    return kind === 'implement' ? 180 : 200;
+  }
+  // 2026-11-29: delegation-health 実測 4件/3229秒の廃棄に基づき、既定 900 秒(全体枠)から
+  // 200 秒に引き下げ。gemini-cli/deepseek と同じ 200 秒上限に統一。
+  if (backendName === 'cheap-code:glm') {
+    const raw = Number(env.CODEX_DO_GLM_TIMEOUT_SECS);
+    if (Number.isFinite(raw) && raw > 0) return raw;
+    return kind === 'implement' ? 180 : 200;
+  }
+  // 2026-11-28 実測: openrouter-code の成功4件は35〜124秒だった一方、固有上限が無く
+  // 既定900秒を継承した transport timeout 1件が900秒を廃棄した。実装・検証専用の
+  // backend なので180秒で打ち切る。未設定 backend の既定900秒は変更しない。
+  if (backendName === 'openrouter-code') {
+    const raw = Number(env.CODEX_DO_OPENROUTER_CODE_TIMEOUT_SECS);
+    if (Number.isFinite(raw) && raw > 0) return raw;
+    return 180;
   }
   if (backendName === 'cursor-agent') {
     const raw = Number(env.CODEX_DO_CURSOR_TIMEOUT_SECS);
@@ -669,6 +791,13 @@ export function backendSpecificTimeoutSecs(backendName, env = process.env, { kin
     return isCursorLongTimeoutKind(kind) ? 1800 : 600;
   }
   return null;
+}
+
+// 連鎖内でも同ドメインの二重 timeout を避ける（冷却は fallback-backend-health 側でドメイン共有）。
+export function shouldSkipFallbackBackendAfterTimeout(backendName, chain = []) {
+  const domain = fallbackBackendFailureDomain(backendName);
+  return Boolean(domain) && chain.some((attempt) => attempt?.outcome === 'timeout'
+    && fallbackBackendFailureDomain(attempt.backend) === domain);
 }
 
 // 冷却中(直近6時間に timeout/blocked)の backend を keepAtLeastOne でチェーンへ戻したときだけ使う
@@ -832,9 +961,9 @@ export function readCodexFallbackOrder(homeDir) {
   return shared === undefined ? null : shared;
 }
 
-function cheapCodeBackend(name, homeDir) {
+export function cheapCodeBackendWithReason(name, homeDir) {
   const provider = name.split(':')[1] || '';
-  if (!['glm', 'deepseek'].includes(provider)) return null;
+  if (!['glm', 'deepseek'].includes(provider)) return { backend: null, reason: 'unknown-provider' };
   // キーが無い機体で cheap-code を先頭にすると毎回即死するので、キーがある時だけ候補に入れる。
   const cooldownFile = path.join(homeDir, '.claude', 'provider-cooldown.json');
   // 仕様C2b: 定額レーン glm が usage_limit でクールダウン中のときは、同じ位置を deepseek へ自動差し替えする。
@@ -847,18 +976,22 @@ function cheapCodeBackend(name, homeDir) {
   const billingName = provider === 'deepseek' ? 'openrouter' : provider;
   const limitedByHistory = providerLimitedUntil(historyFile, billingName) > 0;
   const inCooldown = provider === 'deepseek' && providerCooldownMs(billingName, Date.now(), cooldownFile) > 0;
-  if (provider === 'deepseek' && (limitedByHistory || inCooldown)) return null;
+  if (provider === 'deepseek' && (limitedByHistory || inCooldown)) return { backend: null, reason: 'billing-openrouter' };
   if (provider === 'glm' && (limitedByHistory || providerCooldownMs('glm', Date.now(), cooldownFile) > 0)) {
-    if (!loadDeepseekKey(homeDir)) return null;
-    if (providerLimitedUntil(historyFile, 'openrouter') > 0) return null;
-    if (providerCooldownMs('openrouter', Date.now(), cooldownFile) > 0) return null;
+    if (!loadDeepseekKey(homeDir)) return { backend: null, reason: 'glm-limit-no-deepseek-fallback' };
+    if (providerLimitedUntil(historyFile, 'openrouter') > 0) return { backend: null, reason: 'glm-limit-no-deepseek-fallback' };
+    if (providerCooldownMs('openrouter', Date.now(), cooldownFile) > 0) return { backend: null, reason: 'glm-limit-no-deepseek-fallback' };
     console.error('[codex-do] cheap-code:glm は usage_limit クールダウン中のため cheap-code:deepseek へフォールバックします');
-    return { kind: 'cheap-code', name: 'cheap-code:deepseek', provider: 'deepseek', model: GATEWAY_MODELS.deepseek };
+    return { backend: { kind: 'cheap-code', name: 'cheap-code:deepseek', provider: 'deepseek', model: GATEWAY_MODELS.deepseek } };
   }
   const keyFile = provider === 'glm' ? 'zai.env' : 'openrouter.env';
   const keyEnv = provider === 'glm' ? 'ZAI_API_KEY' : 'OPENROUTER_API_KEY';
-  if (!loadEnvKey(homeDir, keyFile, keyEnv)) return null;
-  return { kind: 'cheap-code', name, provider, model: provider === 'glm' ? 'glm-5.3' : GATEWAY_MODELS.deepseek };
+  if (!loadEnvKey(homeDir, keyFile, keyEnv)) return { backend: null, reason: 'missing-key', keyFile, keyEnv };
+  return { backend: { kind: 'cheap-code', name, provider, model: provider === 'glm' ? 'glm-5.3' : GATEWAY_MODELS.deepseek } };
+}
+
+function cheapCodeBackend(name, homeDir) {
+  return cheapCodeBackendWithReason(name, homeDir).backend;
 }
 
 export function findExecutable(name, { env = process.env, platform = process.platform, existsImpl = fs.existsSync } = {}) {
@@ -901,6 +1034,19 @@ export function findCursorAgentCommand({
   executableAvailable,
   homeDir,
 } = {}) {
+  // Windows の ~/.claude/bin ラッパーは USERPROFILE 配下の PowerShell を経由する。
+  // cursor-agent だけ専用 home で起動して Claude Code の user hooks を隔離できるよう、
+  // インストール本体を先に選ぶ。API key は cursorAgentChildEnv が明示的に引き継ぐ。
+  if (platform === 'win32' && homeDir) {
+    const localAppData = env.LOCALAPPDATA
+      || (env.USERPROFILE ? path.join(env.USERPROFILE, 'AppData', 'Local') : '');
+    if (localAppData) {
+      for (const name of ['cursor-agent.cmd', 'agent.cmd']) {
+        const candidate = path.join(localAppData, 'cursor-agent', name);
+        if (existsImpl(candidate)) return candidate;
+      }
+    }
+  }
   // homeDir を明示したときだけラッパーを優先する（テストの PATH 優先ケースを壊さない）。
   // resolveCursorAgentBackend は必ず homeDir を渡す。
   if (homeDir) {
@@ -982,6 +1128,25 @@ export function buildCursorAgentArgs({ workspace } = {}) {
   const args = ['-p', '--force', '--trust'];
   if (workspace) args.push('--workspace', workspace);
   return args;
+}
+
+export function cursorAgentChildEnv(homeDir, baseEnv = process.env, { mkdirImpl = fs.mkdirSync } = {}) {
+  const env = { ...baseEnv };
+  if (!String(env.CURSOR_API_KEY || '').trim()) {
+    const key = readCursorApiKeyFromEnvFile(homeDir);
+    if (key) env.CURSOR_API_KEY = key;
+  }
+  if (process.platform === 'win32') {
+    // Cursor Agent 2026.11.22 は ~/.claude/settings.json を互換読込し、Claude hook を
+    // PowerShell 文へ変換した後に bash eval へ渡すため、全ツールを fail-closed にする。
+    // Cursor 子プロセスだけ home を隔離し、Claude の user hooks を読ませない。
+    // LOCALAPPDATA / APPDATA は維持するので CLI 本体や通常の Cursor 設定は変えない。
+    const isolatedHome = path.join(os.tmpdir(), 'codex-do-cursor-agent-home');
+    mkdirImpl(isolatedHome, { recursive: true });
+    env.USERPROFILE = isolatedHome;
+    env.HOME = isolatedHome;
+  }
+  return env;
 }
 
 const GEMINI_LAUNCH_WINDOW_MS = 6 * 60 * 60 * 1000;
@@ -1080,7 +1245,8 @@ export function resolveFallbackBackends(homeDir, options = {}) {
   const deepseek = deepseekKey && qwenAvailable && { kind: 'qwen', name: 'deepseek', model: GATEWAY_MODELS.deepseek, baseUrl: OPENROUTER_BASE, apiKey: deepseekKey };
   const openrouter = openrouterKey && qwenAvailable && { kind: 'qwen', name: 'openrouter-free', model: env.CODEX_DO_FREE_MODEL || 'cohere/north-mini-code:free', baseUrl: 'https://openrouter.ai/api/v1', apiKey: openrouterKey };
   const openrouterCode = openrouterKey && qwenAvailable && { kind: 'qwen', name: 'openrouter-code', model: env.CODEX_DO_PAID_CODE_MODEL || 'qwen/qwen3-coder', baseUrl: 'https://openrouter.ai/api/v1', apiKey: openrouterKey };
-  const cursorAgent = resolveCursorAgentBackend(homeDir, { ...options, executableAvailable });
+  const cursorOptIn = String((options.env || process.env).CODEX_DO_ENABLE_CURSOR_AGENT || '') === '1';
+  const cursorAgent = cursorOptIn ? resolveCursorAgentBackend(homeDir, { ...options, executableAvailable }) : null;
   const byName = {
     'cursor-agent': () => cursorAgent,
     'gemini-cli': () => gemini,
@@ -1088,14 +1254,10 @@ export function resolveFallbackBackends(homeDir, options = {}) {
     'openrouter-free': () => openrouter,
     'openrouter-code': () => openrouterCode,
   };
-  const skipCursorAgent = String((options.env || process.env).CODEX_DO_SKIP_CURSOR_AGENT || '') === '1';
+  const skipCursorAgent = !cursorOptIn || String((options.env || process.env).CODEX_DO_SKIP_CURSOR_AGENT || '') === '1';
   function withCursorAgentFirst(backends) {
-    // 定額の Cursor Ultra は「上限のときの代わり」ではなく既定の担当。
-    // local.json があっても implement/verify/investigate/summarize/classify の先頭に置く。
-    // local は残りの安価レーン順だけを上書きする（2026-11-20: 019 の local が
-    // withCursorAgentFirst を丸ごと無効化し、Codex 枠切れ後に deepseek だけが走った）。
-    // テストや明示オプトアウトは CODEX_DO_SKIP_CURSOR_AGENT=1 で、既定順に含まれる分も外す。
-    // 金さん向け最終判断・社外文面の最終確認、または従量課金停止中は入れない。
+    // 2026-11-25 金さん指示: Cursor は追加料金対象のため既定 OFF。
+    // CODEX_DO_ENABLE_CURSOR_AGENT=1 の明示オプトイン時だけ旧互換経路へ入れる。
     if (skipCursorAgent) return backends.filter((b) => b.name !== 'cursor-agent');
     const usesCursor = shouldPreferCursorAgent({
       kind: taskKind,
@@ -1132,10 +1294,17 @@ export function resolveFallbackBackends(homeDir, options = {}) {
       let requested = name;
       if ((taskKind === 'implement' || taskKind === 'verify') && name === 'openrouter-free') requested = 'openrouter-code';
       if ((taskKind === 'summarize' || taskKind === 'classify') && name === 'openrouter-code') requested = 'openrouter-free';
-      const raw = requested.startsWith('cheap-code:') ? cheapCodeBackend(requested, homeDir) : byName[requested]?.();
+      const cheapCodeResult = requested.startsWith('cheap-code:') ? cheapCodeBackendWithReason(requested, homeDir) : null;
+      const raw = cheapCodeResult ? cheapCodeResult.backend : byName[requested]?.();
       const backend = acceptBackend(raw);
       if (backend) backends.push(backend);
-      else if (!raw && !(requested === 'gemini-cli' && (geminiBudgetBlocked || geminiLaunchBlocked))) console.error(`[codex-do] codex-fallback-order.json の ${name} はキー未設定か未知の名前のためスキップ`);
+      else if (!raw && !(requested === 'gemini-cli' && (geminiBudgetBlocked || geminiLaunchBlocked))) {
+        if (cheapCodeResult?.reason === 'billing-openrouter') console.error(`[codex-do] codex-fallback-order.json の ${name} は OpenRouter が残高切れ/クールダウン中のためスキップ（deepseek レーンは OpenRouter 経由。復帰まで待つか入金が必要）`);
+        else if (cheapCodeResult?.reason === 'missing-key') console.error(`[codex-do] codex-fallback-order.json の ${name} はキー未設定のためスキップ（${cheapCodeResult.keyFile} の ${cheapCodeResult.keyEnv}）`);
+        else if (cheapCodeResult?.reason === 'glm-limit-no-deepseek-fallback') console.error(`[codex-do] codex-fallback-order.json の ${name} は GLM が usage_limit 中で、deepseek への退避も利用できないためスキップ（GLM の復帰を待つか OpenRouter のキー・残高・クールダウンを確認）`);
+        else if (cheapCodeResult || !Object.hasOwn(byName, requested)) console.error(`[codex-do] codex-fallback-order.json の ${name} は未知の名前のためスキップ`);
+        else console.error(`[codex-do] codex-fallback-order.json の ${name} はキー未設定のためスキップ`);
+      }
     }
     if (backends.length) return withCursorAgentFirst(uniqueBackendsByName(backends));
     console.error('[codex-do] codex-fallback-order.json に使えるバックエンドが無いため従来順へ戻します');
@@ -1150,7 +1319,7 @@ export function resolveFallbackBackends(homeDir, options = {}) {
   // 「成功が速く確実な cheap-code → 最終手段の gemini-cli」に揃える
   // （delegation-health:fallback_chain_timeout 2026-10-27 起票の対処）。
   const ordered = [];
-  if (taskKind === 'implement' || taskKind === 'verify') ordered.push(cursorAgent);
+  if (cursorOptIn && (taskKind === 'implement' || taskKind === 'verify')) ordered.push(cursorAgent);
   ordered.push(ccDeepseek, ccGlm, gemini);
   if (taskKind === 'implement' || taskKind === 'verify') ordered.push(openrouterCode);
   if (taskKind === 'summarize' || taskKind === 'classify') ordered.push(openrouter);
@@ -1281,28 +1450,13 @@ export function isBackendExhausted(output, stderr) {
   return merged.split(/\r?\n/).some((line) => isHttpStatusCodeLine(line, '429') || isHttpStatusCodeLine(line, '413'));
 }
 
-const MODEL_WARNING_LINE = /^\s*\[claude-code:unrecognized_model\]/;
-const CHEAP_CODE_BANNER = /^\[(?:openrouter|glm):[^\]\r\n]+\]$/;
-
-function modelWarningRemainder(output, stderr) {
-  // cheap-code は回答の有無にかかわらず provider と model を stderr に出す。
-  const stdoutLines = String(output || '').split(/\r?\n/);
-  const stderrLines = String(stderr || '').split(/\r?\n/).filter(line => !CHEAP_CODE_BANNER.test(line));
-  return [...stdoutLines, ...stderrLines].filter(line => !MODEL_WARNING_LINE.test(line)).join('\n').trim();
-}
-
-function hasModelWarning(text) {
-  return String(text || '').split(/\r?\n/).some(line => MODEL_WARNING_LINE.test(line));
-}
-
-export function isLaneIncompatible(output, stderr, status) {
-  return (hasModelWarning(output) || hasModelWarning(stderr)) && (status !== 0 || !modelWarningRemainder(output, stderr));
-}
-
 export function isBackendBillingFailure(output, stderr) {
+  // 語マッチは stderr のみ（stdout の生成本文で誤判定しないようにする）。
+  // HTTP ステータス行（401/402/403）は output・stderr 両方で判定する。
+  const stderrOnly = `${stderr || ''}`;
   const merged = `${output || ''}\n${stderr || ''}`;
-  return /prepayment credits are depleted|payment required/i.test(merged)
-    || merged.split(/\r?\n/).some((line) => isHttpStatusCodeLine(line, '402'));
+  return /prepayment credits are depleted|payment required|insufficient\s+balance|invalid api key|unauthori[sz]ed|forbidden/i.test(stderrOnly)
+    || merged.split(/\r?\n/).some((line) => ['401', '402', '403'].some((code) => isHttpStatusCodeLine(line, code)));
 }
 
 export function isBackendCliMissing(output, stderr) {
@@ -1340,6 +1494,32 @@ export function primaryTimeoutLimitSecs(timeoutSeconds, explicit, env = process.
 }
 
 export const policyStallCheckMs = (env = {}) => positiveEnv(env.CODEX_DO_POLICY_STALL_CHECK_MS, 5000);
+export const DEEPSEEK_FIRST_OUTPUT_TIMEOUT_SECS = 60;
+export const deepseekFirstOutputTimeoutSecs = (env = {}) => positiveEnv(
+  env.CODEX_DO_DEEPSEEK_FIRST_OUTPUT_TIMEOUT_SECS,
+  DEEPSEEK_FIRST_OUTPUT_TIMEOUT_SECS
+);
+
+export function shouldAbortFirstOutputStall({ elapsedSecs, outputChars, stderrChars = 0, timeoutSecs = DEEPSEEK_FIRST_OUTPUT_TIMEOUT_SECS } = {}) {
+  return [elapsedSecs, outputChars, timeoutSecs].every(Number.isFinite)
+    && Number.isFinite(stderrChars)
+    && timeoutSecs > 0
+    && elapsedSecs >= timeoutSecs
+    && outputChars === 0
+    && stderrChars === 0;
+}
+
+// 子 CLI が起動直後に stderr へ書く既知の警告行を除外し、実質的な進捗字数を返す。
+// Node の起動時警告や cheap-code の unknown model 注意は進捗に数えない。
+export function isProgressStderrChars(text) {
+  if (!text || typeof text !== 'string') return 0;
+  const warningLineRx = /^(?:\s*\(?(?:Use\s+`node\s+--trace|node:\d+\)\s*(?:\[DEP\d+\]\s*)?(?:Warning:|DeprecationWarning|ExperimentalWarning)|Warning:|DeprecationWarning|ExperimentalWarning)|.*\[claude-code:unrecognized_model\])/;
+  let progress = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (!warningLineRx.test(line)) progress += line.length;
+  }
+  return progress;
+}
 
 export function shouldAbortPolicyStall({
   elapsedSecs,
@@ -1430,7 +1610,7 @@ export function wslCodexLaunchPlan({ distroFound, codexPresent, versionOk, insta
 export function buildUsageRow({
   result, model, seconds, provider = 'codex', attempts = 1, chain = null,
   timeoutSecs = null, lane = null, escalated = false, promptChars = 0,
-  origin = null, kind = null, cwd = null, reason = '', now = new Date()
+  origin = null, kind = null, cwd = null, reason = '', job = process.env.ORGIAST_JOB || null, order = process.env.ORDER_ID || null, now = new Date()
 } = {}) {
   // child.on('error') で spawn 自体に失敗した行は status が数値で残らず、原因は result.error にしか無い。
   // stderr は空のままなので、放っておくと台帳からは「codex が走って何も出さなかった」と区別できない
@@ -1445,7 +1625,8 @@ export function buildUsageRow({
     launched: result?.launched !== false,
     timedOut: result?.timedOut === true,
     status: executorExitStatus(result),
-    origin, kind,
+    origin, kind, ...(job ? { job } : {}), ...(order ? { order } : {}),
+    ...(process.env.ORDER_VIA_HOOK === '1' ? { via: 'hook' } : {}),
     exitCode: result?.status ?? null,
     cwd,
     stderrTail,
@@ -1471,8 +1652,39 @@ export function clearCooldownAfterRecheck({ home, recheck, result, quotaMatched,
 if (isEntry(import.meta.url)) {
 
 const args = process.argv.slice(2);
+const usage = `使い方: node tools/codex-do.mjs "<指示>" [--cwd <path>] [--prompt-file <file>] [--review] [--timeout <秒>] [--model <slug|astra|sol>] [--effort <low|medium|high|xhigh|max>] [--lane <sol|astra|auto>] [--no-escalate] [--dry-run] [--no-fallback] [--allow-fallback] [--allow-shrink] [--side-effects] [--force-native] [--allow-native] [--require-wsl] [--origin <unattended|interactive>] [--kind <implement|verify|investigate|classify|summarize>] [--budget]
+
+オプション:
+  --help, -h           この使い方を表示して終了（エージェントは起動しない）
+  --prompt-file <file> 指示をファイルから読む（推奨。DONE_CRITERIA 必須）
+  --cwd <path>         作業ディレクトリ（この中だけで作業する）
+  --kind <kind>        implement|verify|investigate|classify|summarize
+  --lane <lane>        sol|astra|auto（既定: auto）
+  --model <slug>       astra|sol|任意スラッグ
+  --effort <level>     low|medium|high|xhigh|max
+  --timeout <秒>       タイムアウト秒（既定: 1800）
+  --dry-run            実行せずプロンプト等を表示
+  --budget             日次件数の割当終了を表示
+  --review             レビューモード
+  --no-fallback        フォールバック抑止
+  --allow-fallback     フォールバック許可
+  --allow-shrink       明示した縮小・削除で縮小ガードを解除
+  --side-effects       副作用ありとして扱う
+  --force-native       ネイティブ Codex を強制
+  --require-wsl        WSL 経路を強制
+  --origin <origin>    unattended|interactive（既定: interactive）
+  --no-escalate        昇格しない
+
+注意: 指示は argv より --prompt-file を推奨（シェルのコマンド置換事故を防ぐ）。
+protocols/HANDOFF.md のテンプレに従う。`;
+// --help を指示文としてエージェントに渡すと無駄な起動になる（本修正の実害）。
+if (args.includes('--help') || args.includes('-h')) {
+  console.log(usage);
+  process.exit(0);
+}
 const dryRun = args.includes('--dry-run');
 const allowFallback = args.includes('--allow-fallback');
+const allowShrink = args.includes('--allow-shrink');
 const forceSideEffects = args.includes('--side-effects');
 const forceNative = args.includes('--force-native') && !args.includes('--require-wsl') && process.env.ORGIAST_CODEX_REQUIRE_WSL !== '1';
 const allowNative = args.includes('--allow-native'); // 互換用の no-op。
@@ -1519,6 +1731,7 @@ if (!cwdValidation.ok) {
 const omitted = new Set();
 if (dryRun) omitted.add(args.indexOf('--dry-run'));
 if (allowFallback) omitted.add(args.indexOf('--allow-fallback'));
+if (allowShrink) omitted.add(args.indexOf('--allow-shrink'));
 if (forceSideEffects) omitted.add(args.indexOf('--side-effects'));
 if (args.includes('--force-native')) omitted.add(args.indexOf('--force-native'));
 if (allowNative) omitted.add(args.indexOf('--allow-native'));
@@ -1533,7 +1746,6 @@ for (const index of [modelIndex, effortIndex, laneIndex, originIndex, kindIndex]
 if (cwdIndex >= 0) { omitted.add(cwdIndex); omitted.add(cwdIndex + 1); }
 if (promptFileIndex >= 0) { omitted.add(promptFileIndex); omitted.add(promptFileIndex + 1); }
 if (timeoutIndex >= 0) { omitted.add(timeoutIndex); omitted.add(timeoutIndex + 1); }
-const usage = '使い方: node tools/codex-do.mjs "<指示>" [--cwd <path>] [--prompt-file <file>] [--review] [--timeout <秒>] [--model <slug|astra|sol>] [--effort <low|medium|high|xhigh|max>] [--lane <sol|astra|auto>] [--no-escalate] [--dry-run] [--no-fallback] [--allow-fallback] [--side-effects] [--force-native] [--allow-native] [--require-wsl] [--origin <unattended|interactive>] [--kind <implement|verify|investigate|classify|summarize>] [--budget]';
 
 if ((modelIndex >= 0 && (!model || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(model))) ||
     (effortIndex >= 0 && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) ||
@@ -1544,11 +1756,9 @@ if ((modelIndex >= 0 && (!model || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(model))
   process.exit(2);
 }
 
-// 残り割当の表示(Codex も GLM も起動しない)。
+// 旧 --budget 呼び出しでもジョブを起動しない。
 if (showBudget) {
-  const summary = budgetSummary({ home: process.env.ORGIAST_HOME || os.homedir() });
-  console.log(JSON.stringify(summary));
-  console.log(`[codex-do] 無人ジョブの残り割当 ${summary.date}: codex ${summary.codex.remaining}/${summary.codex.limit} (使用 ${summary.codex.used}) / glm ${summary.glm.remaining}/${summary.glm.limit} (使用 ${summary.glm.used})`);
+  console.log(JSON.stringify({ dailyLimit: null }));
   process.exit(0);
 }
 
@@ -1568,15 +1778,25 @@ if (promptFileIndex >= 0) {
   if (!promptFile) { console.error(`--prompt-file にファイルパスが必要です\n${usage}`); process.exit(2); }
   try {
     instruction = fs.readFileSync(promptFile, 'utf8');
-    if (!/(?:DONE_CRITERIA|完了条件|成功条件)/.test(instruction)) {
-      console.error('[codex-do] 警告: 指示ファイルに完了条件がありません（protocols/HANDOFF.md 参照）');
-    }
   } catch (error) {
     console.error(`--prompt-file を読めません: ${promptFile} (${error.code || error.message})`);
     process.exit(2);
   }
 }
 if (!instruction.trim()) { console.error(usage); process.exit(2); }
+// --prompt-file 本文や前後空白付き argv が --help/-h だけのときも usage を出して終了する。
+// argv.includes だけでは ' --help ' や prompt-file 経由を取りこぼす。完了条件警告より先に判定する。
+if (isHelpInstruction(instruction)) {
+  console.log(usage);
+  process.exit(0);
+}
+if (allowShrink && !hasExplicitShrinkIntent(instruction)) {
+  console.error('[codex-do] --allow-shrink は指示本文に削除・全文置換・truncate等の明示的な縮小意図がある場合だけ指定できます');
+  process.exit(2);
+}
+if (promptFileIndex >= 0 && !/(?:DONE_CRITERIA|完了条件|成功条件)/.test(instruction)) {
+  console.error('[codex-do] 警告: 指示ファイルに完了条件がありません（protocols/HANDOFF.md 参照）');
+}
 const executionPolicy = decideExecutionPolicy({ instruction, noFallback, allowFallback, sideEffects: forceSideEffects });
 const { irreversible } = executionPolicy;
 noFallback = executionPolicy.noFallback;
@@ -1644,6 +1864,7 @@ const logCodex = () => console.log(`[codex-do] executor=codex model=${selectedLa
 const kindAuto = !explicitKind && !model && lane === 'auto' && !review && (promptFileIndex < 0 || instruction.length < 1500);
 const taskKind = explicitKind || (kindAuto ? classifyTaskKind(instruction) : 'implement');
 const useCodex = CODEX_KINDS.has(taskKind);
+let shrinkSnapshots = [];
 if (dryRun) { console.log(`[codex-do] kind=${taskKind} origin=${origin} route=${useCodex ? 'codex' : 'llm-ask'}`); if (useCodex) logCodex(); console.log(prompt); process.exit(0); }
 if (irreversible) {
   console.error('[codex-do] irreversible: 外部送信を含むため再試行・フォールバックを無効化（1回だけ実行）');
@@ -1666,6 +1887,13 @@ function recordDeferred(gate) {
     fs.appendFileSync(ledger, `${JSON.stringify({ t: new Date().toISOString(), provider: 'codex', model: `codex-cli/${selectedLane.slug || 'default'}`, status: 'deferred', reason: gate.reason, retryAt: gate.retryAt, origin, kind: taskKind, launched: false, cwd, ...(fallbackSkipped ? { fallbackSkipped } : {}) })}\n`, 'utf8');
   } catch {}
 }
+function stopProtectedCheapLane() {
+  const gate = { reason: 'protected_file_cheap_lane', retryAt: Date.now() + 3600000 };
+  recordDeferred(gate);
+  console.error('[codex-do] 保留: protected_file_cheap_lane（保護ファイルを安いレーンへ渡しません）');
+  console.log(JSON.stringify(deferredPayload(gate, { origin, kind: taskKind })));
+  process.exit(EX_TEMPFAIL);
+}
 // WSL 側の Codex ログインが Windows 側と別アカウントなら揃える（揃えたら古いアカウントの上限待ちも消す）。
 // テスト（NODE_TEST_CONTEXT）と明示無効化（CODEX_DO_NO_AUTH_SYNC=1）では実機の WSL に触らない。
 if (useCodex && !forceNative && !process.env.NODE_TEST_CONTEXT && process.env.CODEX_DO_NO_AUTH_SYNC !== '1') {
@@ -1675,20 +1903,17 @@ if (useCodex && !forceNative && !process.env.NODE_TEST_CONTEXT && process.env.CO
 }
 let cooldownRecheck = false;
 if (useCodex) {
-  const gate = decideCodexGate({ home, origin });
+  const gate = decideCodexGate({ home });
   cooldownRecheck = gate.recheck === true;
-  // 全ての deferred 理由（codex_cooldown / usage_limit / unattended_budget 等）で、
+  // 全ての deferred 理由（codex_cooldown / usage_limit 等）で、
   // --no-fallback が無ければ既定で代替バックエンドへ回す。終了コード75は代替が全滅した時だけ。
   if (gate.deferred && !noFallback && resolveFallbackBackends(home, { taskKind, cwd }).length > 0) {
+    if (mentionsProtectedFile(instruction)) stopProtectedCheapLane();
     cooldownSkipCodex = true;
     skipCodexReason = gate.reason;
     launchUnavailable = true;
     const retryAt = new Date(gate.retryAt).toLocaleString();
-    if (skipCodexReason === 'unattended_budget') {
-      console.error(`[codex-do] unattended_budget（無人枠 ${gate.used}/${gate.limit} 件、${retryAt} 以降に回復）のため codex を起動せず代替バックエンドへ回します`);
-    } else {
-      console.error(`[codex-do] ${skipCodexReason}（${retryAt} まで）のため codex を起動せず代替バックエンドへ回します`);
-    }
+    console.error(`[codex-do] ${skipCodexReason}（${retryAt} まで）のため codex を起動せず代替バックエンドへ回します`);
   } else if (gate.deferred) {
     recordDeferred(gate);
     console.error(`[codex-do] 保留: ${gate.reason}（${new Date(gate.retryAt).toLocaleString()} 以降に再試行）`);
@@ -1701,6 +1926,7 @@ if (useCodex) {
 // 下の「空diffなら書き込めていない」判定が一度も発火しないため（2026-09-03 実害）。
 const treeSnapshot = () => snapshotWorkingTree(cwd);
 const treeBefore = treeSnapshot();
+shrinkSnapshots = snapshotShrinkGuardFiles(instruction, { cwd, home });
 let porcelainBefore = '';
 try {
   const porcelainResult = spawnSync('git', ['-C', cwd, 'status', '--porcelain'], { windowsHide: true, encoding: 'utf8' });
@@ -1715,6 +1941,7 @@ const started = Date.now();
 let mockIndex = 0;
 const cheapFirst = executionPolicy.cheapFirstAllowed && useCodex && isCheapFirstEnabled({ kind: taskKind, instruction, review, env: process.env });
 if (cheapFirst) {
+  if (mentionsProtectedFile(instruction)) stopProtectedCheapLane();
   console.error('[codex-do] cheap-first: 安いAIを先に実行します（Codex は失敗時のみ）');
 } else if (executionPolicy.cheapFirstAllowed && useCodex && taskKind === 'implement'
   && !review && !/lane:\s*codex/i.test(String(instruction || ''))
@@ -1730,6 +1957,9 @@ function execute(command, commandArgs, options = {}) {
       const mocks = JSON.parse(process.env.CODEX_DO_MOCK_RESULTS);
       const mock = mocks[mockIndex++];
       if (!mock) throw new Error('CODEX_DO_MOCK_RESULTS exhausted');
+      for (const [file, content] of Object.entries(mock.writeFiles || {})) {
+        fs.writeFileSync(path.isAbsolute(file) ? file : path.join(options.cwd || cwd, file), content, 'utf8');
+      }
       // real:true は mock を使わず実プロセスを起動する（偽 CLI で実行ループ自体を検証するテスト用）。
       if (mock && !mock.real) {
         if (mock.output) process.stdout.write(mock.output);
@@ -1749,7 +1979,7 @@ function execute(command, commandArgs, options = {}) {
     }
   }
   return new Promise((resolve) => {
-    let outputChars = 0, output = '', stderr = '', timedOut = false, abortedPolicyStall = false;
+    let outputChars = 0, output = '', stderr = '', stderrProgressChars = 0, timedOut = false, abortedReason = null;
     const callStarted = Date.now();
     const callTimeoutSeconds = Number.isFinite(options.timeoutSecs) && options.timeoutSecs > 0
       ? options.timeoutSecs
@@ -1757,6 +1987,8 @@ function execute(command, commandArgs, options = {}) {
     const spawnOptions = { ...options };
     delete spawnOptions.timeoutSecs;
     delete spawnOptions.abortPolicyStall;
+    delete spawnOptions.firstOutputTimeoutSecs;
+    delete spawnOptions.abortOnBillingFailure;
     // stdio を全て pipe にして TTY を渡さない。TTY 付きで起動すると codex が端末入力を
     // 待ったまま眠り続ける(2026-08-26 に 1日00:57 hang した実害)。
     const child = spawn(command, commandArgs, { ...spawnOptions, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -1764,7 +1996,7 @@ function execute(command, commandArgs, options = {}) {
     const settle = (value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); clearTimeout(forceTimer); clearInterval(stallTimer);
+      clearTimeout(timer); clearTimeout(forceTimer); clearTimeout(firstOutputTimer); clearInterval(stallTimer);
       resolve(value);
     };
     const timer = setTimeout(() => {
@@ -1772,11 +2004,11 @@ function execute(command, commandArgs, options = {}) {
       // 予算が停滞判定の閾値秒（300秒）以下だと、締切タイマーが周期判定より先に発火し続け、
       // ポリシー拒否で停滞した試行が outcome=timeout として記録される（2026-11-02 実測: gemini-cli 301秒/予算300秒 out0）。
       // 締切到達時点で経過秒は予算に達しているので、秒数条件だけ外して拒否回数・出力字数で同じ判定を行う。
-      if (!abortedPolicyStall
+      if (!abortedReason
         && options.abortPolicyStall === true
         && process.env.CODEX_DO_POLICY_STALL_ABORT !== '0'
         && shouldAbortPolicyStall({ elapsedSecs: callTimeoutSeconds, outputChars, stderr, minElapsedSecs: 0 })) {
-        abortedPolicyStall = true;
+        abortedReason = 'policy_stall';
       }
       console.error(`\n⏱ ${command} が ${callTimeoutSeconds} 秒で応答を終えなかったので停止しました。--timeout で延長できます`);
       // 猶予タイマーは kill より先に張る。kill が同期で固まっても（旧実装の taskkill は最大10秒）
@@ -1785,7 +2017,7 @@ function execute(command, commandArgs, options = {}) {
       // (2026-10-28 実測: 予算600秒の gemini-cli 試行が 1044 秒)。猶予後は close を待たず打ち切る。
       forceTimer = setTimeout(() => {
         for (const stream of [child.stdin, child.stdout, child.stderr]) { try { stream?.destroy(); } catch { /* 既に閉じている */ } }
-        settle({ status: 124, outputChars, output, stderr, timedOut, aborted: abortedPolicyStall ? 'policy_stall' : null });
+        settle({ status: 124, outputChars, output, stderr, timedOut, aborted: abortedReason });
       }, timeoutKillGraceMs(process.env));
       forceTimer.unref?.();
       killProcessTree(child);
@@ -1794,7 +2026,7 @@ function execute(command, commandArgs, options = {}) {
     // 拒否が閾値秒より前に出尽くして以後 stderr が静かになる停滞（2026-10-23 実測: gemini が拒否3回後に
     // 無音で600秒）は chunk 到着時の判定では再評価されないため、周期タイマーでも同じ判定を回す。
     const checkPolicyStall = () => {
-      if (abortedPolicyStall
+      if (abortedReason
         || options.abortPolicyStall !== true
         || process.env.CODEX_DO_POLICY_STALL_ABORT === '0'
         || !shouldAbortPolicyStall({
@@ -1803,21 +2035,57 @@ function execute(command, commandArgs, options = {}) {
           stderr,
           minElapsedSecs: policyStallMinElapsedSecs(process.env)
         })) return;
-      abortedPolicyStall = true;
+      abortedReason = 'policy_stall';
       console.error(`
 [codex-do] ${command} はポリシー拒否が続き、出力 ${outputChars} 文字のまま停滞したため停止します`);
       killProcessTree(child);
     };
     const stallTimer = setInterval(checkPolicyStall, policyStallCheckMs(process.env));
     stallTimer.unref?.();
-    child.stdout.on('data', (chunk) => { outputChars += chunk.length; output += chunk.toString(); process.stdout.write(chunk); });
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
-      process.stderr.write(chunk);
-      checkPolicyStall();
+    const abortChild = (reason) => {
+      abortedReason = reason;
+      if (!forceTimer) {
+        forceTimer = setTimeout(() => {
+          for (const stream of [child.stdin, child.stdout, child.stderr]) { try { stream?.destroy(); } catch {} }
+          settle({ status: 3, outputChars, output, stderr, timedOut: false, aborted: abortedReason });
+        }, timeoutKillGraceMs(process.env));
+        forceTimer.unref?.();
+      }
+      killProcessTree(child);
+    };
+    const firstOutputTimeoutSecs = Number(options.firstOutputTimeoutSecs);
+    const firstOutputTimer = Number.isFinite(firstOutputTimeoutSecs) && firstOutputTimeoutSecs > 0
+      ? setTimeout(() => {
+          if (!shouldAbortFirstOutputStall({ elapsedSecs: firstOutputTimeoutSecs, outputChars, stderrChars: stderrProgressChars, timeoutSecs: firstOutputTimeoutSecs })) return;
+          console.error(`\n[codex-do] ${command} は ${firstOutputTimeoutSecs} 秒間、出力が無いため停止します`);
+          abortChild('first_output_stall');
+        }, firstOutputTimeoutSecs * 1000)
+      : null;
+    firstOutputTimer?.unref?.();
+    const abortBillingIfNeeded = () => {
+      if (abortedReason || options.abortOnBillingFailure !== true || !isBackendBillingFailure(output, stderr)) return;
+      console.error(`\n[codex-do] ${command} の課金停止応答を検出したため待たずに停止します`);
+      abortChild('billing');
+    };
+    child.stdout.on('data', (chunk) => {
+      outputChars += chunk.length; output += chunk.toString(); process.stdout.write(chunk);
+      clearTimeout(firstOutputTimer);
+      // stdout の生成本文で誤判定しないため abortBillingIfNeeded は呼ばない
     });
-    child.on('error', (error) => settle({ status: null, error, outputChars, output, stderr, timedOut, aborted: abortedPolicyStall ? 'policy_stall' : null }));
-    child.on('close', (status) => settle({ status: timedOut ? 124 : status, outputChars, output, stderr, timedOut, aborted: abortedPolicyStall ? 'policy_stall' : null }));
+    child.stderr.on('data', (chunk) => {
+      const chunkStr = chunk.toString();
+      stderr += chunkStr;
+      process.stderr.write(chunk);
+      const progress = isProgressStderrChars(chunkStr);
+      if (progress > 0) {
+        stderrProgressChars += progress;
+        clearTimeout(firstOutputTimer);
+      }
+      checkPolicyStall();
+      abortBillingIfNeeded();
+    });
+    child.on('error', (error) => settle({ status: null, error, outputChars, output, stderr, timedOut, aborted: abortedReason }));
+    child.on('close', (status) => settle({ status: timedOut ? 124 : status, outputChars, output, stderr, timedOut, aborted: abortedReason }));
     // 指示は stdin で渡し、必ず閉じる。閉じないと codex が
     // "Reading additional input from stdin..." のまま永久に待つ。
     const textToSend = options.promptText ?? prompt;
@@ -1832,7 +2100,14 @@ async function executeCheapCode(backend, backendTimeout) {
   fs.writeFileSync(promptFile, prompt, 'utf8');
   try {
     const cheapCode = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cheap-code.mjs');
-    return await execute(process.execPath, [cheapCode, '--provider', backend.provider, '--prompt-file', promptFile, '--cwd', cwd], { cwd, timeoutSecs: backendTimeout });
+    return await execute(process.execPath, [cheapCode, '--provider', backend.provider, '--prompt-file', promptFile, '--cwd', cwd], {
+      cwd,
+      timeoutSecs: backendTimeout,
+      ...(backend.provider === 'deepseek' ? {
+        firstOutputTimeoutSecs: deepseekFirstOutputTimeoutSecs(process.env),
+        abortOnBillingFailure: true,
+      } : {}),
+    });
   } finally {
     try { fs.rmSync(promptFile, { force: true }); } catch {}
   }
@@ -1849,7 +2124,7 @@ let escalated = false;
 // などの情報行)だけが stderrTail に残り、delegation-health は「全滅」の原因を stderrTail から
 // 特定できない(2026-10-19 実測: fallback 3件の stderrTail は全て無害な情報行だった)。
 let ledgerReason = '';
-function recordUsage(result, modelName, seconds, provider = 'codex', attempts = 1, chain = null) {
+function recordUsage(result, modelName, seconds, provider = 'codex', attempts = 1, chain = null, reasonOverride = '') {
   try {
     const ledger = path.join(home, '.claude', 'executor-usage.jsonl');
     fs.mkdirSync(path.dirname(ledger), { recursive: true });
@@ -1857,7 +2132,7 @@ function recordUsage(result, modelName, seconds, provider = 'codex', attempts = 
       result, model: modelName, seconds, provider, attempts, chain,
       timeoutSecs: timeoutSeconds, lane: selectedLane.reason, escalated,
       promptChars: prompt.length, origin, kind: taskKind, cwd,
-      reason: ledgerReason
+      reason: reasonOverride || ledgerReason
     });
     fs.appendFileSync(ledger, `${JSON.stringify(row)}\n`, 'utf8');
   } catch {}
@@ -1903,15 +2178,6 @@ if (!useCodex) {
   process.exit(routedStatus);
 }
 
-function cursorAgentChildEnv(homeDir, baseEnv = process.env) {
-  const env = { ...baseEnv };
-  if (!String(env.CURSOR_API_KEY || '').trim()) {
-    const key = readCursorApiKeyFromEnvFile(homeDir);
-    if (key) env.CURSOR_API_KEY = key;
-  }
-  return env;
-}
-
 async function executeCursorAgent(backend, { timeoutSecs, promptText, cwd: runCwd = cwd } = {}) {
   const cmd = backend.command || 'cursor-agent';
   return execute(cmd, buildCursorAgentArgs({ workspace: runCwd }), {
@@ -1927,12 +2193,19 @@ async function tryCheapFirstFallback() {
   if (!cheapFirst) return null;
   const resolvedBackends = resolveFallbackBackends(home, { taskKind, cwd });
   const cooling = coolingBackendNames(home);
-  const backends = deprioritizeUnreliableBackends(skipCoolingBackends(resolvedBackends, cooling, { keepNames: ['cursor-agent'] }), readFallbackBackendHistory(home));
+  const history = readFallbackBackendHistory(home);
+  // 2026-11-29: cheap-first は「安いAIを先に試す」最適化であって必須ではない。
+  // 冷却中の backend が1件も使えなければ諦めて Codex に回す（keepAtLeastOne=false）。
+  const backends = deprioritizeUnreliableBackends(deprioritizeRecentFailures(skipCoolingBackends(resolvedBackends, cooling, { keepNames: ['cursor-agent'], keepAtLeastOne: false }), history), history);
   if (backends.length === 0) return { succeeded: false, result: null, chainResult: [], lastBackend: null };
   const chainResult = [];
   let lastBackend = null, lastResult = null, cheapSucceeded = false;
   const chainStarted = Date.now();
   for (const [bi, backend] of backends.entries()) {
+    if (shouldSkipFallbackBackendAfterTimeout(backend.name, chainResult)) {
+      console.error(`[codex-do] cheap-first: ${backend.name} は同じ upstream の timeout 済み候補があるためスキップします`);
+      continue;
+    }
     const isLast = bi === backends.length - 1;
     const bt = effectiveBackendTimeoutSecs(backend.name, {
       chainBudget: chainBackendBudgetSecs(timeoutSeconds, (Date.now() - chainStarted) / 1000, process.env, { backendName: backend.name, kind: taskKind }),
@@ -1950,15 +2223,23 @@ async function tryCheapFirstFallback() {
         ? await executeCheapCode(backend, bt)
         : backend.kind === 'cursor-agent'
           ? await executeCursorAgent(backend, { timeoutSecs: bt, promptText: prompt })
-          : await execute('qwen', buildQwenArgs({ timeoutSecs: bt, model: backend.model }), { cwd, env: buildQwenEnv(process.env, backend.apiKey, { model: backend.model, baseUrl: backend.baseUrl }), shell: process.platform === 'win32', timeoutSecs: bt });
+          : await execute('qwen', buildQwenArgs({ timeoutSecs: bt, model: backend.model }), {
+            cwd,
+            env: buildQwenEnv(process.env, backend.apiKey, { model: backend.model, baseUrl: backend.baseUrl }),
+            shell: process.platform === 'win32',
+            timeoutSecs: bt,
+            firstOutputTimeoutSecs: deepseekFirstOutputTimeoutSecs(process.env),
+            abortOnBillingFailure: true,
+          });
     lastResult = res;
     if (res.status === null) res.status = 1;
     const cliMissing = isBackendCliMissing(res.output, `${res.stderr || ''}\n${res.error?.message || ''}`);
     const billingFailure = isBackendBillingFailure(res.output, res.stderr);
     if (backend.name === 'gemini-cli' && billingFailure) rememberProviderBillingFailure(home, 'gemini');
+    if ((backend.name === 'deepseek' || backend.name === 'cheap-code:deepseek') && billingFailure) rememberProviderBillingFailure(home, 'openrouter');
     const exhausted = isBackendExhausted(res.output, res.stderr) || (backend.kind === 'cheap-code' && res.status === 3);
     const laneIncompatible = isLaneIncompatible(res.output, res.stderr, res.status);
-    const dec = shouldAdvanceToNextBackend({ timedOut: res.timedOut === true, status: res.status, exhausted, cliMissing, aborted: res.aborted === 'policy_stall', laneIncompatible });
+    const dec = shouldAdvanceToNextBackend({ timedOut: res.timedOut === true, status: res.status, exhausted, cliMissing, aborted: Boolean(res.aborted), laneIncompatible });
     const diffNow = dec.outcome === 'ok' && (backend.name === 'openrouter-free' || backend.name === 'openrouter-code')
       ? spawnSync('git', ['-C', cwd, 'diff', '--stat'], { windowsHide: true, encoding: 'utf8' })
       : null;
@@ -2188,7 +2469,16 @@ async function executeCodex() {
     const tail = String(result?.stderr || '').replace(/\s+/g, ' ').trim().slice(-200);
     if (attempt === 1) console.error(`[codex-do] codex が ${elapsed.toFixed(1)} 秒で出力ゼロ(exit ${result.status})のため 1 回だけ再試行します${tail ? `: ${tail}` : ''}`);
   }
-  recordUsage(result, `codex-cli/${selectedLane.slug || 'default'}`, seconds, 'codex', attempts);
+  // Codex CLI が編集・テストまで進めた後、final 応答だけを書かず exit 1 になることがある。
+  // out=0 だけでは「何も実行されなかった」と区別できないため、作業証跡を台帳へ残す。
+  const completedWorkWithoutFinal = result?.timedOut !== true && Number(result?.status) !== 0
+    && (result?.outputChars || 0) === 0 && seconds >= FAST_FAIL_SECS
+    && (treeBefore.trim() !== treeSnapshot().trim() || Boolean(verifyExternalWork({
+      output: `${result?.output || ''}\n${result?.stderr || ''}`, cwd, started,
+      status: result?.status, timedOut: result?.timedOut,
+    })));
+  recordUsage(result, `codex-cli/${selectedLane.slug || 'default'}`, seconds, 'codex', attempts, null,
+    completedWorkWithoutFinal ? 'work_completed_no_final' : '');
   return result;
 }
 
@@ -2244,7 +2534,11 @@ if (!cheapFirst && preferCursorDefault) {
 }
 if (cheapFirst) {
   const cheapResult = await tryCheapFirstFallback();
-  cheapFirstFallbackDone = true;
+  // 2026-11-30(018 実害): 候補が1件も無い（全部が冷却スキップ）場合は「cheap-first 実行済み」にしない。
+  // true のままだと keepAtLeastOne=true と生存 probe を備えた通常のフォールバック経路へ到達できず、
+  // Codex も冷却中だと1件も実装しないまま exit 3 で終わる。
+  const cheapFirstRanAnyBackend = (cheapResult?.chainResult?.length || 0) > 0;
+  cheapFirstFallbackDone = cheapFirstRanAnyBackend;
   if (cheapResult?.succeeded) {
     const secs2 = (Date.now() - started) / 1000;
     result = cheapResult.result;
@@ -2259,7 +2553,9 @@ if (cheapFirst) {
     fallbackChain = cheapResult?.chainResult || [];
     fallbackBackend = cheapResult?.lastBackend || null;
     lastBackend = cheapResult?.lastBackend || null;
-    console.error('[codex-do] cheap-first: 代替 AI が全て失敗したため Codex を起動します');
+    console.error(cheapFirstRanAnyBackend
+      ? '[codex-do] cheap-first: 代替 AI が全て失敗したため Codex を起動します'
+      : '[codex-do] cheap-first: 冷却中で候補が0件のため、生存確認つきの通常フォールバック経路へ進みます');
   }
 }
 while (!(cheapFirstFallbackDone && executorName === 'fallback')) {
@@ -2298,8 +2594,15 @@ if (quotaCheck.matched && selectedLane.slug !== ASTRA) {
     try { writeCodexCooldownFile(claudeFile(home, 'codex-cooldown.json'), parseUsageLimitUntil(limitText)); } catch {}
   }
 }
-const fallbackReason = skipCodexReason === 'unattended_budget' ? 'Codex 無人枠の日次上限に到達'
-  : cooldownSkipCodex ? 'Codex usage limit クールダウン中'
+// Codex 本体が縮小した直後に失敗・上限扱いになった場合も、フォールバックへ渡す前に復元する。
+// 最終検査まで待つと安いレーンが壊れた内容を引き継いで再編集してしまう。
+let shrinkRestored = restoreShrunkFiles(shrinkSnapshots, { allowShrink });
+if (shrinkRestored.length) {
+  for (const item of shrinkRestored) console.error(`[codex-do] shrink_guard_restored: ${item.file} ${item.beforeLines}→${item.afterLines} 行`);
+  result.status = 1;
+  noFallback = true;
+}
+const fallbackReason = cooldownSkipCodex ? 'Codex usage limit クールダウン中'
   : authFailed ? 'Codex 未ログイン(認証失敗)'
   : launchUnavailable ? 'WSL 経路が無く codex を起動できない'
   : quotaCheck.matched ? 'Codex usage limit を検出' : 'Astra 昇格後も失敗';
@@ -2317,6 +2620,7 @@ if (!irreversible && (quotaCheck.matched || escalationFailed || launchUnavailabl
   } else if (cheapFirstFallbackDone) {
     console.error('[codex-do] cheap-first で代替 AI は既に実行済みです（Codex も失敗）。台帳は cheap-first の chain が残っています');
   } else {
+    if (mentionsProtectedFile(instruction)) stopProtectedCheapLane();
     executorName = 'fallback';
     if (launchUnavailable && !cooldownSkipCodex) console.error('[codex-do] WSL の codex 経路が使えないため、代替バックエンドで実行します（WSL を整備するか、承知の上で native を使うなら --allow-native）');
     console.log(`[codex-do] executor=fallback (理由: ${fallbackReason})`);
@@ -2325,7 +2629,8 @@ if (!irreversible && (quotaCheck.matched || escalationFailed || launchUnavailabl
 
     const resolvedBackends = resolveFallbackBackends(home, { taskKind, cwd });
     const cooling = coolingBackendNames(home);
-    const backends = deprioritizeUnreliableBackends(skipCoolingBackends(resolvedBackends, cooling, { keepNames: ['cursor-agent'] }), readFallbackBackendHistory(home));
+    const history = readFallbackBackendHistory(home);
+    const backends = deprioritizeUnreliableBackends(deprioritizeRecentFailures(skipCoolingBackends(resolvedBackends, cooling, { keepNames: ['cursor-agent'] }), history), history);
     if (backends.length === 0) {
       console.error('GEMINI_API_KEY、OPENROUTER_API_KEY、ZAI_API_KEY が無いためフォールバックを実行できません');
       result.status = 1;
@@ -2373,6 +2678,10 @@ if (!irreversible && (quotaCheck.matched || escalationFailed || launchUnavailabl
       const chainStarted = Date.now();
       fallbackChain = [];
       for (const [backendIndex, backend] of backends.entries()) {
+        if (shouldSkipFallbackBackendAfterTimeout(backend.name, fallbackChain)) {
+          console.error(`[codex-do] backend=${backend.name} は同じ upstream の timeout 済み候補があるためスキップします`);
+          continue;
+        }
         const isCooling = cooling.has(backend.name);
         const isLast = backendIndex === backends.length - 1;
         // 冷却中（かつ末尾以外）の backend は本番実行前に短い生存確認を行う。
@@ -2437,7 +2746,9 @@ if (!irreversible && (quotaCheck.matched || escalationFailed || launchUnavailabl
                 cwd,
                 env: buildQwenEnv(process.env, backend.apiKey, { model: backend.model, baseUrl: backend.baseUrl }),
                 shell: process.platform === 'win32',
-                timeoutSecs: backendTimeout
+                timeoutSecs: backendTimeout,
+                firstOutputTimeoutSecs: deepseekFirstOutputTimeoutSecs(process.env),
+                abortOnBillingFailure: true,
               });
         const originalStatus = result.status;
         if (result.status === null) {
@@ -2448,10 +2759,11 @@ if (!irreversible && (quotaCheck.matched || escalationFailed || launchUnavailabl
         const cliMissing = isBackendCliMissing(result.output, `${result.stderr || ''}\n${result.error?.message || ''}`);
         const billingFailure = isBackendBillingFailure(result.output, result.stderr);
         if (backend.name === 'gemini-cli' && billingFailure) rememberProviderBillingFailure(home, 'gemini');
+        if ((backend.name === 'deepseek' || backend.name === 'cheap-code:deepseek') && billingFailure) rememberProviderBillingFailure(home, 'openrouter');
         const exhausted = isBackendExhausted(result.output, result.stderr)
           || (backend.kind === 'cheap-code' && result.status === 3);
         const laneIncompatible = isLaneIncompatible(result.output, result.stderr, result.status);
-        const decision = shouldAdvanceToNextBackend({ timedOut: result.timedOut === true, status: result.status, exhausted, cliMissing, aborted: result.aborted === 'policy_stall', laneIncompatible });
+        const decision = shouldAdvanceToNextBackend({ timedOut: result.timedOut === true, status: result.status, exhausted, cliMissing, aborted: Boolean(result.aborted), laneIncompatible });
         const outcome = decision.outcome;
 
         fallbackChain.push({
@@ -2478,7 +2790,14 @@ if (!irreversible && (quotaCheck.matched || escalationFailed || launchUnavailabl
         // deepseek は 10:13:40 に 568秒で成功しているのに、その後の 12:23 も timeout 扱いで
         // 300秒+600秒を再試行）。成功を残せば冷却は実績どおり即座に解ける。
         if (outcome === 'blocked') {
-          console.error(`[codex-do] backend=${backend.name} がポリシー拒否で停滞しているため ${fallbackChain.at(-1).secs} 秒で打ち切って次へ`);
+          const blockedReason = result.aborted === 'policy_stall'
+            ? 'ポリシー拒否で停滞している'
+            : result.aborted === 'first_output_stall'
+              ? '初回出力なしで停滞している'
+              : result.aborted === 'billing'
+                ? '課金停止応答を返した'
+                : 'blocked になった';
+          console.error(`[codex-do] backend=${backend.name} が${blockedReason}ため ${fallbackChain.at(-1).secs} 秒で打ち切って次へ`);
         } else if (outcome === 'timeout') {
           console.error(`[codex-do] backend=${backend.name} が ${backendTimeout} 秒でタイムアウトしたため次のバックエンドへ移ります`);
         } else if (outcome === 'cli_missing') {
@@ -2534,6 +2853,13 @@ if (!irreversible && (quotaCheck.matched || escalationFailed || launchUnavailabl
       }
     }
   }
+}
+
+shrinkRestored = restoreShrunkFiles(shrinkSnapshots, { allowShrink });
+if (shrinkRestored.length) {
+  for (const item of shrinkRestored) console.error(`[codex-do] shrink_guard_restored: ${item.file} ${item.beforeLines}→${item.afterLines} 行`);
+  result.status = 1;
+  ledgerReason = `shrink_guard_restored: ${shrinkRestored[0].file} ${shrinkRestored[0].beforeLines}→${shrinkRestored[0].afterLines} 行`;
 }
 
 // 実行後の作業ツリー（git diff HEAD ＋ 未追跡ファイル全行）を unified diff 文字列へ合成する。

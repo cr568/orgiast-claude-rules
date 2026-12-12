@@ -7,6 +7,7 @@ import { buildClassifyPrompt, cleanupState, collectNew, initialState, isGmailNoi
 
 const NOW = Date.parse('2026-11-23T06:10:00.000Z');
 const config = {
+  dispatchMethod: 'fleet-mail',
   excludeNetworks: ['ChatGPT Dots', 'Grok Bot', 'Muse'],
   routes: {
     learning: { pc: '000', target: '000KimPC', session: 'session-1', cwd: 'C:\\work', description: 'あつまる石井塾 ラーニング勉強会（陽介さん・健作さん）' },
@@ -24,6 +25,13 @@ const baseDeps = overrides => ({
   searchGmail: async () => ({ messages: [] }), classify: async () => '{"route":"unknown"}', sendFleet: async () => ({ id: 'mail-1', method: 'fleet-mail' }), launchLocal: async () => ({ id: 'local-1', method: 'local-hidden' }), statusFleet: async () => 'done', statusLocal: async () => 'done', ...overrides
 });
 const options = home => ({ home, stateFile: path.join(home, '.claude', 'inbound-router', 'state.json'), config, now: NOW, dryRun: true });
+
+test('実設定は learning と discord-existing 以外を @rules-repo にする', () => {
+  const actual = JSON.parse(fs.readFileSync(new URL('../config/inbound-router.json', import.meta.url), 'utf8'));
+  for (const [name, route] of Object.entries(actual.routes)) {
+    if (!['learning', 'discord-existing'].includes(name)) assert.equal(route.cwd, '@rules-repo', name);
+  }
+});
 
 test('新着0件で llm-ask と fleet-mail を呼ばない', async () => {
   let classify = 0, fleet = 0; const home = temp();
@@ -90,6 +98,69 @@ test('60分未完了で再投入、3回で unknown', async () => {
   state.dispatches[0].sentAt = NOW - 61 * 60_000; await retryDispatches(state, { now: NOW, deps: baseDeps({ statusFleet: async () => 'pending' }), config, dryRun: false, plans }); assert.equal(state.dispatches[0].status, 'abandoned'); assert.equal(state.unknown[0].reason, '渡したが未着手');
 });
 
+test('再送の sendFleet が throw しても run() は status=partial で返り failures に source retry:toho が載る', async () => {
+  const home = temp(), stateFile = path.join(home, 'state.json'), state = initialState();
+  state.dispatches.push({ id: 'd1', method: 'fleet-mail', route: 'toho', pc: '999', itemKeys: ['x'], items: [], sentAt: NOW - 61 * 60_000, attempts: 0, status: 'failed' });
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+
+  const testConfig = {
+    ...config,
+    routes: {
+      ...config.routes,
+      toho: { pc: '999', target: '作業用999', cwd: 'C:\\work', description: '東邦鋼業' }
+    }
+  };
+
+  const result = await run({
+    ...options(home),
+    stateFile,
+    now: NOW + 61 * 60_000,
+    dryRun: false,
+    config: testConfig
+  }, baseDeps({
+    searchGmail: async () => ({ messages: [] }),
+    statusFleet: async () => 'failed',
+    sendFleet: async () => { throw new Error('fleet_mail_error: test error'); }
+  }));
+
+  assert.equal(result.status, 'partial');
+  assert.ok(result.failures.some(f => f.source === 'retry:toho'));
+
+  // dispatchesの状態も確認
+  const updatedState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const dispatch = updatedState.dispatches[0];
+  assert.equal(dispatch.attempts, 1);
+  assert.equal(dispatch.status, 'failed');
+});
+
+test('3回失敗後の次回で abandoned になり unknown に積まれる', async () => {
+  const state = initialState(); state.__file = path.join(temp(), 'state.json');
+  state.dispatches.push({ id: 'd1', method: 'fleet-mail', route: 'toho', pc: '011', itemKeys: ['x'], items: [], sentAt: NOW - 61 * 60_000, attempts: 3, status: 'failed' });
+
+  const plans = [];
+  await retryDispatches(state, { now: NOW, deps: baseDeps({ statusFleet: async () => 'pending' }), config, dryRun: false, plans });
+
+  assert.equal(state.dispatches[0].status, 'abandoned');
+  assert.equal(state.unknown.length, 1);
+  assert.equal(state.unknown[0].id, 'abandoned:d1');
+});
+
+test('code の無い Error の message が failures の code に残る', async () => {
+  const state = initialState(); state.__file = path.join(temp(), 'state.json');
+  state.dispatches.push({ id: 'd1', method: 'fleet-mail', route: 'toho', pc: '011', itemKeys: ['x'], items: [], sentAt: NOW - 61 * 60_000, attempts: 0, status: 'sent' });
+
+  const failures = [];
+  const plans = [];
+  await retryDispatches(state, { now: NOW, deps: baseDeps({
+    statusFleet: async () => 'pending',
+    sendFleet: async () => { throw new Error('test error message'); }
+  }), config, dryRun: false, plans, failures });
+
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].source, 'retry:toho');
+  assert.equal(failures[0].code, 'test error message');
+});
+
 test('9/15/21時の見回りで summary の他行を保持', () => {
   const dir = temp(), state = initialState(); state.unknown.push({ id: 'u', item: { kind: 'gmail', mailbox: 'kim@orgiast.jp', title: '要返信', sender: 'x', time: new Date(NOW).toISOString(), text: 'こんにちは' }, candidates: ['sales'] }); fs.writeFileSync(path.join(dir, 'summary.md'), '| name | last | status | count | file |\n|---|---|---|---:|---|\n| other | x | ok | 0 | a |\n');
   const file = writeDigest({ state, now: NOW, reportDir: dir }); assert.ok(file); const summary = fs.readFileSync(path.join(dir, 'summary.md'), 'utf8'); assert.match(summary, /\| other \|/); assert.match(summary, /\| inbound-router \|/); assert.ok(fs.existsSync(path.join(dir, 'latest-inbound-router.md')));
@@ -151,6 +222,34 @@ test('設定した自動メールと件名をnoise扱いし自社Fromは除外�
   assert.equal(isGmailNoise({ from: 'seisaku-team@orgiast.jp', subject: 'Delivery Status Notification' }, noiseConfig), false);
 });
 
+test('dodaの営業・キャンペーンメールはnoise、応募者メールはnoiseにしない', () => {
+  const cfg = {};
+  assert.equal(isGmailNoise({
+    from: '"株式会社ピーアール・デイリー石田" <haruna.ishida@prdaily.jp>',
+    subject: '★★★3ヶ月掲載28万円プラン★★★ 【11/27(金）御申込限定！！】',
+    body: '業界屈指の知名度を誇る「doda」に 12週間28万円',
+    labels: ['CATEGORY_FORUMS'],
+  }, cfg), true);
+  assert.equal(isGmailNoise({
+    from: '"株式会社HOPE　荒川" <honoka.arakawa@p-hope.jp>',
+    subject: '1ヶ月換算「約6万円～」で大手求人サイトに1年間掲載する方法：HOPE荒川',
+    body: '『doda★1年間掲載プラン』',
+    labels: ['CATEGORY_FORUMS'],
+  }, cfg), true);
+  assert.equal(isGmailNoise({
+    from: '"doda法人サポートセンター" <client@doda.jp>',
+    subject: '「なぜ通らない？」社内稟議でやりがちな6つのNGとは',
+    body: 'パーソルキャリア株式会社 doda法人サポートセンターでございます。',
+    labels: [],
+  }, cfg), true);
+  assert.equal(isGmailNoise({
+    from: '"doda" <notify@doda.jp>',
+    subject: '応募者からの応募通知（履歴書）',
+    body: 'doda経由で応募者の履歴書が届きました。',
+    labels: [],
+  }, cfg), false);
+});
+
 test('件名・チャット名・送信者だけで学会をboothより優先し本文はmatchBody時だけ見る', () => {
   const routingConfig = { routes: { gakkai: {}, booth: {}, learning: {} }, rules: [
     { route: 'gakkai', includes: ['学術集会'] }, { route: 'learning', includes: ['石井塾'], matchBody: true }, { route: 'booth', includes: ['展示'] }
@@ -173,11 +272,204 @@ test('AI判定プロンプトに全routeの説明・unknown条件・confidence�
   assert.match(prompt, /個人・家族・友人・雑談/); assert.match(prompt, /confidence/);
 });
 
-test('common.ps1がある時はGB-WriteReport経由でsummaryを更新する', { skip: process.platform !== 'win32' }, () => {
+test('common.ps1がある時はGB-WriteReport経由でレポートを書き、二重ヘッダーにならない', { skip: process.platform !== 'win32' }, () => {
   const home = temp(), reportDir = path.join(home, 'gb-reports'), offloadDir = path.join(home, 'gb-offload');
-  fs.mkdirSync(offloadDir); fs.writeFileSync(path.join(offloadDir, 'common.ps1'), "function GB-WriteReport { param($Job,$Body,$Flags,$Status) Set-Content -Path (Join-Path $PSScriptRoot 'called.txt') -Value \"$Job|$Flags|$Status\" }");
-  const state = initialState(); state.unknown.push({ id: 'u', item: { kind: 'gmail', mailbox: 'x', title: '要確認', sender: 'a', time: new Date(NOW).toISOString(), text: 'x' } });
-  assert.ok(writeDigest({ state, now: NOW, reportDir }));
-  assert.match(fs.readFileSync(path.join(offloadDir, 'called.txt'), 'utf8'), /inbound-router\|1\|/);
+  fs.mkdirSync(offloadDir);
+  // Mock GB-WriteReport: saves Body to received.txt, writes a report file with its own header + Body, outputs the path
+  fs.writeFileSync(path.join(offloadDir, 'common.ps1'), `
+function GB-WriteReport {
+  param($Job,$Body,$Flags,$Status)
+  [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'received.txt'), $Body, (New-Object Text.UTF8Encoding($false)))
+  $reportFile = Join-Path $reportDir 'inbound-router-20990101-0000.md'
+  "# inbound-router  PC=  x  status=x  要判断=0\`r\`n\`r\`n" + $Body | Out-File -FilePath $reportFile -Encoding utf8
+  Write-Output $reportFile
+}
+`.replace('$reportDir', reportDir.replace(/\\/g, '\\\\')));
+  const state = initialState();
+  state.unknown.push({ id: 'u', item: { kind: 'gmail', mailbox: 'x', title: '要確認', sender: 'a', time: new Date(NOW).toISOString(), text: 'x' } });
+  const result = writeDigest({ state, now: NOW, reportDir });
+  assert.ok(result);
+  // received.txt should contain sections only (no header line)
+  const received = fs.readFileSync(path.join(offloadDir, 'received.txt'), 'utf8');
+  assert.match(received, /^## 🚩要判断/);
+  assert.doesNotMatch(received, /^# inbound-router /);
+  // latest and returned file should have single header with PC and flags
+  const latest = fs.readFileSync(path.join(reportDir, 'latest-inbound-router.md'), 'utf8');
+  const headerLines = latest.split(/\r?\n/).filter(l => l.startsWith('# inbound-router '));
+  assert.equal(headerLines.length, 1);
+  assert.match(headerLines[0], /PC=/);
+  assert.doesNotMatch(headerLines[0], /PC=  /);
+  assert.match(headerLines[0], /要判断=1/);
   assert.equal(fs.existsSync(path.join(reportDir, 'summary.md')), false);
+});
+
+test('pc-label.txtがBOM+CRLFだけのときフォールバックでos.hostname()を使う', () => {
+  const home = temp(), reportDir = path.join(home, 'gb-reports'), offloadDir = path.join(home, 'gb-offload');
+  fs.mkdirSync(offloadDir, { recursive: true });
+  fs.writeFileSync(path.join(offloadDir, 'pc-label.txt'), '\uFEFF\r\n', 'utf8');
+  const state = initialState();
+  state.unknown.push({ id: 'u', item: { kind: 'gmail', mailbox: 'x', title: '要確認', sender: 'a', time: new Date(NOW).toISOString(), text: 'x' } });
+  const result = writeDigest({ state, now: NOW, reportDir });
+  assert.ok(result);
+  const latest = fs.readFileSync(path.join(reportDir, 'latest-inbound-router.md'), 'utf8');
+  const firstLine = latest.split(/\r?\n/)[0];
+  assert.match(firstLine, new RegExp(`PC=${os.hostname()}`));
+});
+
+test('common.ps1経由で日本語件名が文字化けせず、latestのヘッダーは1つ', { skip: process.platform !== 'win32' }, () => {
+  const home = temp(), reportDir = path.join(home, 'gb-reports'), offloadDir = path.join(home, 'gb-offload');
+  fs.mkdirSync(offloadDir, { recursive: true });
+  fs.writeFileSync(path.join(offloadDir, 'common.ps1'), `
+function GB-WriteReport {
+  param($Job,$Body,$Flags,$Status)
+  [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'received.txt'), $Body, (New-Object Text.UTF8Encoding($false)))
+  $reportFile = Join-Path $reportDir 'inbound-router-20990101-0000.md'
+  "# inbound-router  PC=  x  status=x  要判断=0\`r\`n\`r\`n" + $Body | Out-File -FilePath $reportFile -Encoding utf8
+  Write-Output $reportFile
+}
+`.replace('$reportDir', reportDir.replace(/\\/g, '\\\\')));
+  const state = initialState();
+  state.unknown.push({ id: 'u', item: { kind: 'gmail', mailbox: 'x', title: 'テスト件名です', sender: 'a', time: new Date(NOW).toISOString(), text: '本文です' } });
+  const result = writeDigest({ state, now: NOW, reportDir });
+  assert.ok(result);
+  // (a) received.txt: sections only, no header, Japanese preserved
+  const received = fs.readFileSync(path.join(offloadDir, 'received.txt'), 'utf8');
+  assert.match(received, /^## 🚩要判断/);
+  assert.match(received, /テスト件名です/);
+  assert.doesNotMatch(received, /^# inbound-router /);
+  // (b) latest and returned file: single header, PC non-empty, flags correct, Japanese preserved
+  const latest = fs.readFileSync(path.join(reportDir, 'latest-inbound-router.md'), 'utf8');
+  const headerLines = latest.split(/\r?\n/).filter(l => l.startsWith('# inbound-router '));
+  assert.equal(headerLines.length, 1);
+  assert.match(headerLines[0], /PC=/);
+  assert.doesNotMatch(headerLines[0], /PC=  /);
+  assert.match(headerLines[0], /要判断=1/);
+  assert.match(latest, /テスト件名です/);
+  const returned = fs.readFileSync(result, 'utf8');
+  assert.equal(returned, latest);
+});
+
+test('停止PCの26件を000へ2分割で渡し、deliveredを再送しない', async () => {
+  const opts = { ...options(temp()), dryRun: false, config: { ...config, dispatchMethod: undefined } };
+  const messages = Array.from({ length: 26 }, (_, i) => ({
+    id: `mail-${i}`, threadId: `thread-${i}`, internalDate: NOW,
+    from: 'client@example.com', subject: '見積', body: 'あ'.repeat(401),
+  }));
+  let order = '指示ID: 20261122-existing\n';
+  const uploads = [];
+  const deps = baseDeps({
+    searchGmail: async ({ user, skipId }) => ({ messages: user === 'kim@orgiast.jp' ? messages.filter(m => !skipId(m.id)) : [] }),
+    classify: async () => '{"route":"sales","confidence":0.9}',
+    sendFleet: async () => assert.fail('unexpected fleet send'),
+    statusFleet: async () => assert.fail('unexpected fleet status'),
+    getDriveToken: async () => 'token',
+    driveApi: async (_token, raw, init = {}) => {
+      const url = new URL(raw);
+      const query = url.searchParams.get('q');
+      if (query?.includes('latest-order-poll-011.md')) {
+        return Response.json({ files: [{ modifiedTime: new Date(NOW - 181 * 60_000).toISOString() }] });
+      }
+      if (query?.includes('order-000.md')) return Response.json({ files: [{ id: 'order-file' }] });
+      assert.match(url.pathname, /\/order-file$/);
+      if (init.method === 'PATCH') {
+        order = init.body;
+        uploads.push(order);
+      }
+      return new Response(order);
+    },
+  });
+
+  const first = await run(opts, deps);
+  assert.deepEqual(first.failures, []);
+  assert.equal(uploads.length, 2);
+  const { dispatches } = JSON.parse(fs.readFileSync(opts.stateFile, 'utf8'));
+  assert.deepEqual(dispatches.map(d => d.items.length), [25, 1]);
+  assert.equal(new Set(dispatches.map(d => d.id)).size, 2);
+  for (const d of dispatches) {
+    assert.match(d.id, /^20261123-1510-000-inbound-sales-[a-f0-9]{6}$/);
+    assert.deepEqual([d.pc, d.intendedPc, d.status, d.method, d.fileId], ['000', '011', 'delivered', 'order', 'order-file']);
+  }
+  assert.match(order, /担当PC 011 のポーラー停止のため 000 で代行。011 復旧後は 011 に引き継ぐ/);
+  assert.match(order, /summary-000\.md/);
+  assert.ok(order.includes('あ'.repeat(400)));
+  assert.ok(!order.includes('あ'.repeat(401)));
+  const second = await run({ ...opts, now: NOW + 2 * 3600_000 }, deps);
+  assert.deepEqual(second.failures, []);
+  assert.equal(second.dispatches, 0);
+  assert.equal(uploads.length, 2);
+});
+
+const redispatchItem = id => ({ kind: 'beeper', source: 'beeper:chat', chatId: 'chat', id, text: '' });
+const oldDispatch = (id, status, route, ids, sentAt = NOW - 3600_000) => ({
+  id, status, route, sentAt, method: 'fleet-mail', items: ids.map(redispatchItem),
+  itemKeys: ids.map(key => `beeper:chat:${key}`),
+});
+
+test('再振り分けは範囲・完了・配送済み・停止ルートを確認し、項目を一度だけ送る', async () => {
+  const opts = { ...options(temp()), redispatchAbandoned: true, config: { ...config, orderChunkSize: 1 } };
+  const state = initialState();
+  state.dispatches.push(
+    oldDispatch('first', 'abandoned', 'sales', ['a', 'b', 'done']),
+    oldDispatch('second', 'abandoned', 'sales', ['b', 'delivered']),
+    oldDispatch('done', 'done', 'learning', ['done']),
+    oldDispatch('delivered', 'delivered', 'learning', ['delivered']),
+    oldDispatch('old', 'abandoned', 'sales', ['old'], NOW - 8 * 86400_000),
+    oldDispatch('disabled', 'abandoned', 'discord-existing', ['disabled']),
+  );
+  fs.mkdirSync(path.dirname(opts.stateFile), { recursive: true });
+  fs.writeFileSync(opts.stateFile, JSON.stringify(state));
+  const sentItems = [];
+  const deps = {
+    getAccounts: () => assert.fail('unexpected collection'),
+    getDriveToken: () => assert.fail('unexpected authentication'),
+    sendOrder: async ({ body }) => {
+      sentItems.push(...body.map(i => i.id));
+      return { id: `order-${sentItems.length}`, method: 'order', pc: '000', intendedPc: '011' };
+    },
+  };
+  const dry = await run(opts, deps);
+  assert.deepEqual(dry.routes.sales, {
+    abandonedDispatches: 2, uniqueItems: 2, excludedDone: 2, sent: 0, orderIds: [], targetPc: '011',
+  });
+  assert.deepEqual(JSON.parse(fs.readFileSync(opts.stateFile, 'utf8')), state);
+  const result = await run({ ...opts, dryRun: false }, deps);
+  assert.deepEqual(sentItems, ['a', 'b']);
+  assert.deepEqual(result.routes.sales.orderIds, ['order-1', 'order-2']);
+  assert.equal(result.routes.sales.targetPc, '000');
+  const saved = JSON.parse(fs.readFileSync(opts.stateFile, 'utf8'));
+  assert.deepEqual(saved.dispatches.slice(0, 2).map(d => [d.status, d.redispatchedAs]), [
+    ['redispatched', ['order-1', 'order-2']], ['redispatched', ['order-2']],
+  ]);
+  assert.ok(saved.dispatches.slice(-2).every(d => d.status === 'delivered' && d.method === 'order'));
+  const second = await run({ ...opts, dryRun: false }, deps);
+  assert.equal(second.totals.sent, 0);
+  assert.deepEqual(sentItems, ['a', 'b']);
+});
+
+test('再振り分けの一部が失敗しても他ルートを送り、次回は未配送分だけを送る', async () => {
+  const opts = { ...options(temp()), redispatchAbandoned: true, dryRun: false, config: { ...config, orderChunkSize: 1 } };
+  const state = initialState();
+  state.dispatches.push(
+    oldDispatch('sales', 'abandoned', 'sales', ['a', 'b']),
+    oldDispatch('learning', 'abandoned', 'learning', ['c']),
+  );
+  fs.mkdirSync(path.dirname(opts.stateFile), { recursive: true });
+  fs.writeFileSync(opts.stateFile, JSON.stringify(state));
+  let fail = true;
+  const deps = {
+    sendOrder: async ({ body: [item] }) => {
+      if (item.id === 'b' && fail) throw new Error('upload_failed');
+      return { id: `order-${item.id}`, method: 'order' };
+    },
+  };
+  const first = await run(opts, deps);
+  assert.equal(first.status, 'partial');
+  assert.deepEqual(first.failures, [{ source: 'redispatch:sales', code: 'upload_failed' }]);
+  assert.deepEqual(first.totals.orderIds, ['order-a', 'order-c']);
+  fail = false;
+  const second = await run(opts, deps);
+  assert.deepEqual(second.totals.orderIds, ['order-b']);
+  const saved = JSON.parse(fs.readFileSync(opts.stateFile, 'utf8'));
+  assert.deepEqual(saved.dispatches[0].redispatchedAs, ['order-a', 'order-b']);
+  assert.equal(saved.dispatches[0].status, 'redispatched');
 });

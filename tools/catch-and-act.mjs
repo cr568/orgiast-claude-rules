@@ -14,6 +14,7 @@ import { gwsFetch } from './lib/gws-proxy.mjs';
 import { addItem, readInboxItem } from './kim-inbox.mjs';
 import { findEntry, tokyoToday } from './lahaina-daily-message.mjs';
 import { isEntry } from './is-entry.mjs';
+import { GAKKAI_CALENDAR, isLogisticsPickupText, resolveCalendarTarget, routeCalendar } from './lib/calendar-shared.mjs';
 
 const exec = promisify(execFile), HOUR = 3600000, DAY = 24 * HOUR;
 export const KINDS = ['schedule_change', 'submission', 'reply_needed', 'request', 'none'];
@@ -75,7 +76,7 @@ export function parseClassification(raw) {
 }
 
 export function makeClassifier({ home, classifier = 'llm-ask', execute = exec } = {}) {
-  if (!['cursor', 'llm-ask'].includes(classifier)) throw new Error('classifier must be cursor or llm-ask');
+  if (classifier !== 'llm-ask') throw new Error('classifier must be llm-ask');
   const failed = new Set();
   return async m => {
     const fallback = keywordClassification(m);
@@ -90,19 +91,21 @@ title: 短い予定名/件名。draft: 返信案(約束・実行済みの断定�
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'catch-classify-'));
     try {
       const file = path.join(temp, 'prompt.txt'); fs.writeFileSync(file, prompt, { mode: 0o600 });
-      for (const provider of [...(classifier === 'cursor' ? ['cursor'] : []), 'glm', 'deepseek', 'groq']) {
+      for (const provider of ['glm', 'deepseek', 'groq']) {
         if (failed.has(provider)) continue;
         try {
-          const command = provider === 'cursor' ? 'cursor-agent' : process.execPath;
-          const args = provider === 'cursor'
-            ? ['--print', '--mode=ask', '--model', 'gpt-5', '--output-format', 'text', prompt]
-            : [fileURLToPath(new URL('./llm-ask.mjs', import.meta.url)), '--provider', provider, '--prefer-provider', '--no-fallback', '--category', 'classification', '--max', '1000', '--per-provider-timeout-ms', '18000', '--prompt-file', file];
+          const command = process.execPath;
+          const args = [fileURLToPath(new URL('./llm-ask.mjs', import.meta.url)), '--provider', provider, '--prefer-provider', '--no-fallback', '--category', 'classification', '--max', '1000', '--per-provider-timeout-ms', '18000', '--prompt-file', file];
           const { stdout } = await execute(command, args, { cwd: temp, windowsHide: true, timeout: 22000, maxBuffer: 1024 * 1024, env: { ...process.env, ORGIAST_HOME: home } });
           const result = parseClassification(stdout);
           // An actual photo in the designated group must not disappear due to an AI mistake.
           if (m.chat === '株式会社ラハイナ' && (m.attachments || []).some(isPhoto)) result.kind = 'submission';
           return { ...result, method: provider };
-        } catch { failed.add(provider); }
+        } catch (e) {
+          // llm-ask の時間あたり上限(exit 75)は失敗扱いにせず、キーワード分類で固定せず次回に回す。
+          if (e?.code === 75) throw Object.assign(new Error('llm rate cap'), { code: 'rate_capped' });
+          failed.add(provider);
+        }
       }
       return fallback;
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
@@ -203,18 +206,27 @@ export function schedulePlan(m, c, watch, now) {
   return { date, start, end, originalDate: evidence.dates.includes(c.originalDate) ? c.originalDate : null, title, eventId: pinned?.eventId };
 }
 
-export async function changeSchedule(m, c, { watch, now, calendar, key, beforeChange = () => {} }) {
+export async function changeSchedule(m, c, { watch, now, calendar, getCalendar = async () => calendar, key, beforeChange = () => {} }) {
   const plan = schedulePlan(m, c, watch, now);
   if (!plan) return { pending: true, reason: '日付・時刻・対象予定の確認が必要' };
+  const summary = plan.start ? plan.title.replace(/^【仮】/, '').replace(/[（(][^）)]*(?:未定|調整中)[^）)]*[）)]/g, '') : `【仮】${plan.title.replace(/^【仮】/, '')}（時間未定）`;
+  const pickup = !plan.eventId && (isLogisticsPickupText(m.text) || isLogisticsPickupText(plan.title));
+  const routedCalendarId = plan.eventId ? 'primary' : pickup ? GAKKAI_CALENDAR : routeCalendar({ summary, description: m.text });
+  const targetCalendar = routedCalendarId === 'primary' ? calendar : await getCalendar(routedCalendarId);
+  const calendarResult = routedCalendarId === 'primary' ? {} : { calendarId: routedCalendarId };
   let existing;
   if (plan.eventId) {
-    existing = await calendar.get(plan.eventId);
+    existing = await targetCalendar.get(plan.eventId);
     if (!existing || existing.status === 'cancelled') return { pending: true, reason: 'watch の対象予定が見つからない' };
   } else {
     const found = new Map();
     for (const date of new Set([plan.date, plan.originalDate].filter(Boolean))) {
-      const events = await calendar.list(`${date}T12:00:00+09:00`, { timeMin: `${date}T00:00:00+09:00`, end: `${dayAfter(date)}T00:00:00+09:00` });
+      const events = await targetCalendar.list(`${date}T12:00:00+09:00`, { timeMin: `${date}T00:00:00+09:00`, end: `${dayAfter(date)}T00:00:00+09:00` });
       for (const e of events) {
+        if (pickup) {
+          if (e.status !== 'cancelled' && isLogisticsPickupText(e.summary)) found.set(e.id, e);
+          continue;
+        }
         const a = normalizedTitle(e.summary), b = normalizedTitle(plan.title);
         if (e.status !== 'cancelled' && a && b && (a === b || (Math.min(a.length, b.length) >= 5 && (a.includes(b) || b.includes(a))))) found.set(e.id, e);
       }
@@ -224,9 +236,8 @@ export async function changeSchedule(m, c, { watch, now, calendar, key, beforeCh
     if (!existing && /変更|延期|リスケ/.test(m.text) && !plan.originalDate) return { pending: true, reason: '変更元の予定が不明' };
   }
   const oldStamp = existing?.extendedProperties?.private?.catchReceivedAt;
-  if (oldStamp && Date.parse(oldStamp) >= Date.parse(m.ts)) return { done: true, action: 'calendar_already_applied', eventId: existing.id };
+  if (oldStamp && Date.parse(oldStamp) >= Date.parse(m.ts)) return { done: true, action: 'calendar_already_applied', eventId: existing.id, ...calendarResult };
   if (existing?.start?.dateTime && !plan.start && !/時間未定|時刻未定|時間は未定|時刻は未定/.test(m.text)) return { pending: true, reason: '既存の確定時刻を解除する根拠がないため確認が必要' };
-  const summary = plan.start ? plan.title.replace(/^【仮】/, '').replace(/[（(][^）)]*(?:未定|調整中)[^）)]*[）)]/g, '') : `【仮】${plan.title.replace(/^【仮】/, '')}（時間未定）`;
   let end = plan.end;
   const oldDuration = Date.parse(existing?.end?.dateTime) - Date.parse(existing?.start?.dateTime);
   if (plan.start && (!end || Date.parse(end) <= Date.parse(plan.start) || Date.parse(end) - Date.parse(plan.start) > DAY)) end = new Date(Date.parse(plan.start) + (oldDuration > 0 && oldDuration <= DAY ? oldDuration : HOUR)).toISOString();
@@ -236,11 +247,19 @@ export async function changeSchedule(m, c, { watch, now, calendar, key, beforeCh
     transparency: plan.start ? 'opaque' : 'transparent',
     extendedProperties: { private: { ...existing?.extendedProperties?.private, catchReceivedAt: m.ts, catchKey: hash(key) } } };
   await beforeChange(existing || null, body);
-  const event = existing ? await calendar.reschedule(existing.id, body) : await calendar.create({ ...body, id: `caa${hash(key)}` });
-  return { done: true, action: existing ? 'calendar_updated' : 'calendar_created', eventId: event.id };
+  if (!existing) {
+    const resolved = resolveCalendarTarget(body, routedCalendarId, { source: 'catch-and-act', creating: true });
+    if (resolved.calendarId !== routedCalendarId) {
+      routedCalendarId = resolved.calendarId;
+      targetCalendar = await getCalendar(routedCalendarId);
+      Object.assign(calendarResult, routedCalendarId === 'primary' ? { calendarId: undefined } : { calendarId: routedCalendarId });
+    }
+  }
+  const event = existing ? await targetCalendar.reschedule(existing.id, body) : await targetCalendar.create({ ...body, id: `caa${hash(key)}` });
+  return { done: true, action: existing ? 'calendar_updated' : 'calendar_created', eventId: event.id, ...calendarResult };
 }
 
-export async function act(item, key, { home, root, watch, now, calendar, inbox, download = downloadAttachment }) {
+export async function act(item, key, { home, root, watch, now, calendar, getCalendar = calendar, inbox, download = downloadAttachment }) {
   const m = item.message, c = item.classification;
   const notify = async (kind, text, suffix = '', urgent = false) => {
     const record = await inbox({ kind, text, source: 'catch-and-act', dedupeKey: `catch-and-act:${hash(key)}${suffix}`, urgent, ...(urgent ? { priority: 'high' } : {}) });
@@ -250,7 +269,7 @@ export async function act(item, key, { home, root, watch, now, calendar, inbox, 
   if (c.kind === 'none') return { status: 'done', action: 'none' };
   if (c.kind === 'schedule_change') {
     const result = schedulePlan(m, c, watch, now)
-      ? await changeSchedule(m, c, { watch, now, calendar: await calendar(), key, beforeChange: (event, proposed) => {
+      ? await changeSchedule(m, c, { watch, now, calendar: await getCalendar(), getCalendar, key, beforeChange: (event, proposed) => {
         const journal = path.join(root, 'calendar-journal', hash(key) + '.json');
         if (!fs.existsSync(journal)) save(journal, { key, at: new Date(now).toISOString(), before: event, proposed });
       } })
@@ -266,7 +285,18 @@ export async function act(item, key, { home, root, watch, now, calendar, inbox, 
     const queueFile = path.join(root, 'insta-queue', hash(key) + '.json');
     const previous = read(queueFile, null);
     const caption = previous?.caption || `牛窓のラハイナより。\n${theme?.theme || '今日のラハイナ'}\n${String(m.text || '').slice(0, 300)}\n#ラハイナ #牛窓 #犬と泊まれる宿`;
-    const queue = { ...previous, key, date, theme: theme?.theme || null, deadline, caption, status: previous?.status || 'awaiting_approval', photos: previous?.photos || [], source: { channel: m.channel, id: m.id }, mediaOwner: 'Muse', errors: [] };
+    // Check standing auto-post approval. If approval file exists and scope matches,
+    // skip manual approval and enqueue directly with 'approved' status.
+    const approvalFile = path.join(root, 'instagram-autopost-approval.json');
+    let autoApproved = false;
+    try {
+      const approval = JSON.parse(fs.readFileSync(approvalFile, 'utf8'));
+      autoApproved = approval?.scope?.business === '株式会社ラハイナ'
+        && approval?.scope?.sourceFilter === 'todays_theme_photo'
+        && approval?.approvedBy;
+    } catch {}
+    const defaultStatus = previous?.status || (autoApproved ? 'approved' : 'awaiting_approval');
+    const queue = { ...previous, key, date, theme: theme?.theme || null, deadline, caption, status: defaultStatus, photos: previous?.photos || [], source: { channel: m.channel, id: m.id }, mediaOwner: 'Muse', errors: [] };
     const photos = m.attachments.filter(isPhoto);
     for (let i = 0; i < photos.length; i++) {
       const file = path.join(root, 'insta-queue', `${hash(key)}-${i}.image`);
@@ -278,6 +308,9 @@ export async function act(item, key, { home, root, watch, now, calendar, inbox, 
       } catch { queue.errors.push(`写真${i + 1}の取得に失敗。Beeper中継の添付取得対応を確認`); }
     }
     save(queueFile, queue);
+    if (autoApproved && !queue.errors.length) {
+      return { status: 'done', action: 'insta_auto_approved', queueFile, deadline, notifyText: '' };
+    }
     const text = `Instagram 投稿承認（送信は未実行）\n期限: ${deadline}\n写真: ${queue.photos.join('\n') || '取得待ち'}\n${queue.errors.join('\n')}\nテーマ: ${queue.theme || '当日テーマ未登録・要確認'}\n投稿文全文:\n${caption}\nキュー: ${queueFile}\n画像調整: Muse`;
     const inboxId = await notify('ask', text, queue.errors.length ? ':attachment-failed' : '');
     return { status: queue.errors.length ? 'retry' : 'pending', inboxId, action: 'insta_queued', queueFile, deadline, notifyText: text };
@@ -345,8 +378,16 @@ export async function run({ home = process.env.ORGIAST_HOME || os.homedir(), cla
     const collected = await (deps.collect || collect)({ state, checkpoint, until: now, since: state.since, stop });
     report.fetched = collected.counts; report.failures.push(...collected.failures);
     const classify = deps.classify || makeClassifier({ home, classifier });
-    let client;
-    const calendar = deps.calendar || (async () => client ||= createCalendarClient(await calendarToken({ impersonate: MAILBOXES[0] }), gwsFetch, undefined, MAILBOXES[0]));
+    const calendarClients = new Map();
+    const defaultGetCalendar = async (calendarId = MAILBOXES[0]) => {
+      const targetId = calendarId === 'primary' ? MAILBOXES[0] : calendarId;
+      if (!calendarClients.has(targetId)) {
+        const impersonate = targetId === GAKKAI_CALENDAR ? GAKKAI_CALENDAR : MAILBOXES[0];
+        calendarClients.set(targetId, createCalendarClient(await calendarToken({ impersonate }), gwsFetch, undefined, targetId));
+      }
+      return calendarClients.get(targetId);
+    };
+    const getCalendar = deps.getCalendar || deps.calendar || defaultGetCalendar;
     // Bulk automatic FYIs must not consume the action budget ahead of human messages.
     for (const item of Object.values(state.items)) {
       if (item.status !== 'new' || !item.message.automated || item.classification) continue;
@@ -370,7 +411,7 @@ export async function run({ home = process.env.ORGIAST_HOME || os.homedir(), cla
         checkpoint();
         const c = item.classification; report.classified[c.kind]++;
         if (c.method === 'keywords') report.keywordFallback++;
-        const outcome = await act(item, key, { home, root, watch, now, calendar, inbox, download: deps.download });
+        const outcome = await act(item, key, { home, root, watch, now, getCalendar, inbox, download: deps.download });
         Object.assign(item, outcome); delete item.error;
         report.actions[outcome.action] = (report.actions[outcome.action] || 0) + 1;
         if (outcome.status === 'retry') report.failures.push({ stage: 'attachment', code: 'download_failed' });
@@ -398,6 +439,6 @@ export async function run({ home = process.env.ORGIAST_HOME || os.homedir(), cla
 if (isEntry(import.meta.url)) {
   const args = process.argv.slice(2);
   const classifier = args.includes('--classifier') ? args[args.indexOf('--classifier') + 1] : 'llm-ask';
-  if (!['cursor', 'llm-ask'].includes(classifier)) { console.error('Use --classifier cursor|llm-ask'); process.exitCode = 2; }
+  if (classifier !== 'llm-ask') { console.error('Use --classifier llm-ask'); process.exitCode = 2; }
   else run({ classifier, runnerLog: args.includes('--runner-log') }).then(report => { if (!args.includes('--runner-log')) console.log(JSON.stringify(report)); if (report.status !== 'ok') process.exitCode = 1; }).catch(() => { console.error('catch-and-act failed; inspect local state/log'); process.exitCode = 1; });
 }

@@ -9,6 +9,30 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { OPENROUTER_GEMINI_MODEL } from './llm-ask.mjs';
 
 const execute = promisify(execFile);
+test('hook 由来の ORDER_ID は via hook とともに台帳へ残る', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-ask-hook-order-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ledger = path.join(dir, 'executor-usage.jsonl');
+  const mock = path.join(dir, 'mock.mjs');
+  fs.writeFileSync(mock, `globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: {} }));`);
+  await execute(process.execPath, [
+    '--import', pathToFileURL(mock).href,
+    fileURLToPath(new URL('./llm-ask.mjs', import.meta.url)),
+    '--provider', 'groq', '--no-fallback', '--usage-file', ledger, 'test',
+  ], {
+    env: {
+      ...process.env,
+      ORGIAST_HOME: dir,
+      GROQ_API_KEY: 'test-only',
+      ORDER_ID: 'order-123',
+      ORDER_VIA_HOOK: '1',
+    },
+  });
+  const row = JSON.parse(fs.readFileSync(ledger, 'utf8').trim());
+  assert.equal(row.order, 'order-123');
+  assert.equal(row.via, 'hook');
+});
+
 test('LLM CLI reads a long UTF-8 prompt file verbatim without interpreting its contents as arguments', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-ask-file-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -120,6 +144,28 @@ test('fallback chain replaces keyless Gemini candidate with OpenRouter Gemini', 
   assert.equal(stdout.trim(), 'OK');
   assert.ok(stderr.includes(`MODEL ${OPENROUTER_GEMINI_MODEL}`));
   assert.ok(stderr.includes(`[openrouter:${OPENROUTER_GEMINI_MODEL}]`));
+});
+
+test('finish_reason=length で [truncated] 警告を stderr に出力する', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-trunc-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mock = path.join(dir, 'mock.mjs');
+  fs.writeFileSync(mock, `globalThis.fetch = async (url, init) => new Response(JSON.stringify({ choices: [{ message: { content: '短い' }, finish_reason: 'length' }], usage: { completion_tokens: 10 } }));`);
+  const { stdout, stderr } = await execute(process.execPath, ['--import', pathToFileURL(mock).href, fileURLToPath(new URL('./llm-ask.mjs', import.meta.url)), '--provider', 'groq', '--no-fallback', '--no-persist', 'test'], { env: { ...process.env, ORGIAST_HOME: dir, GROQ_API_KEY: 'test-only' } });
+  assert.equal(stdout.trim(), '短い');
+  assert.match(stderr, /\[truncated\]/);
+  assert.match(stderr, /finish_reason=length/);
+  assert.match(stderr, /out=10tok/);
+});
+
+test('finish_reason=stop では [truncated] 警告を出力しない', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-notrunc-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mock = path.join(dir, 'mock.mjs');
+  fs.writeFileSync(mock, `globalThis.fetch = async (url, init) => new Response(JSON.stringify({ choices: [{ message: { content: '全文' }, finish_reason: 'stop' }], usage: {} }));`);
+  const { stdout, stderr } = await execute(process.execPath, ['--import', pathToFileURL(mock).href, fileURLToPath(new URL('./llm-ask.mjs', import.meta.url)), '--provider', 'groq', '--no-fallback', '--no-persist', 'test'], { env: { ...process.env, ORGIAST_HOME: dir, GROQ_API_KEY: 'test-only' } });
+  assert.equal(stdout.trim(), '全文');
+  assert.doesNotMatch(stderr, /\[truncated\]/);
 });
 
 test('print-key-status reports native Gemini key status without OpenRouter substitution', async t => {
