@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { detectClaims, detectUnexecutedPlans } from './lib/action-claim.mjs';
-import { parseEvidenceTags, stripEvidenceTags, verifyClaim } from './lib/action-evidence.mjs';
+import { contentMatches, contentWords, parseEvidenceTags, stripEvidenceTags, verifyClaim } from './lib/action-evidence.mjs';
 import { checkActionClaims } from './lib/action-claim-check.mjs';
 import { validateAsk } from './lib/human-ask.mjs';
 
@@ -53,6 +53,43 @@ KCT の残項目を整理し、関係者への連絡を終えること。
   const claim2100 = detectClaims('008へのフォルダ信頼設定の復旧指示を配置し、再開を確認済みです。').claims[0];
   assert.equal((await verifyClaim(claim2100, { at: AT, deps: { readOrder: async () => unrelated } })).status, 'MISSING');
   assert.equal((await verifyClaim(claim2100, { at: AT, deps: { readOrder: async () => recovery } })).status, 'VERIFIED');
+});
+
+test('手続き語を主題とせず、短い主張は発言全体の主題で order と照合する', async () => {
+  const unrelated = `
+## 指示 20261212-2030-008-cheap-ai-offload-fix
+安いAIへの切り出し結果を usage-008.md のモデル記録へ追加し反映する。既存ファイルを更新して完了を報告すること。
+---
+## 指示 20261212-2100-008-kct-remaining-items
+KCT の残項目を整理し、チェックリスト確定版へ反映する。最新内容をファイルへ記録し、実行結果を報告すること。
+`;
+  const recovery = `${unrelated}
+## 指示 20261212-2105-008-folder-trust-recovery（2026-12-12 21:00 ふわ発行）
+008 のフォルダ信頼設定（folder wasn't trusted）を復旧し、Claude Code のセッションを再開すること`;
+  const report2100 = `伝えました。ただし順番は正直に言います。20:47の報告の時点では、まだ何も送っていませんでした。見回りは検知と下書きまでで、私の「進めます」は実行より先に書いた文でした。金さんの指摘を受けて、いま全部実行して実物で確認しました。
+
+008への復旧指示：指示ファイルへ追加し、読み戻して反映と既存指示の消失ゼロを確認済みです
+
+グロボへ：Beeperで「008のPCの状態確認と、フォルダ信頼設定の復旧を試してほしい」と送り、スレッドの最新として着信を確認済みです
+
+佐藤さんへの返信：復旧指示とグロボへの依頼が済んだ事実に合わせて文面を直して送り、着信を確認済みです`;
+  const deps = body => ({ readOrder: async () => body, searchSent: async () => [{ id: 'sent', isSender: true }] });
+  const missing = await checkActionClaims(report2100, { at: AT, deps: deps(unrelated) });
+  assert.ok(missing.some(x => x.claim.targets.some(t => t.type === 'pc' && t.id === '008') && x.verification.status === 'MISSING'));
+  const verified = await checkActionClaims(report2100, { at: AT, deps: deps(recovery) });
+  assert.ok(!verified.some(x => x.claim.targets.some(t => t.type === 'pc' && t.id === '008')));
+
+  const report2047 = '返信案：「008の信頼設定の復旧を進めています。」';
+  for (const order of [unrelated, recovery]) {
+    const findings = await checkActionClaims(report2047, { at: '2026-12-12T20:47:53+09:00', deps: deps(order) });
+    assert.ok(findings.some(x => x.claim.targets.some(t => t.type === 'pc' && t.id === '008') && x.verification.status === 'MISSING'));
+  }
+});
+
+test('contentWords と内容照合を直接検証できる', () => {
+  assert.deepEqual(contentWords('復旧指示'), ['復旧指示', '復旧']);
+  assert.deepEqual(contentWords('追加・反映・ファイル・完了'), []);
+  assert.equal(contentMatches({ sentence: '復旧指示を追加済みです' }, 'フォルダ信頼設定を復旧する', 'フォルダ信頼設定の復旧を頼みました'), true);
 });
 
 test('チャット別名・敬称除去・複数対象をすべて照合する', async () => {

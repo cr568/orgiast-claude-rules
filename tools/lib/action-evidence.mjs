@@ -12,7 +12,9 @@ export function stripEvidenceTags(text) { return String(text ?? '').replace(TAG_
 
 function timeOf(message) { return Date.parse(message?.timestamp || message?.at || message?.createdAt || message?.date || 0); }
 const aliases = JSON.parse(fs.readFileSync(new URL('../../config/action-claim-aliases.json', import.meta.url), 'utf8'));
-const GENERIC_WORDS = new Set(['PC', '指示', '依頼', '連絡', '返信', '送信', '配置', '登録', '共有', '確認', '対応', '作業', '状態', '本日', '進め', 'さん']);
+const GENERIC_WORDS = new Set(['PC', '指示', '依頼', '連絡', '返信', '送信', '配置', '登録', '共有', '確認', '対応', '作業', '状態', '本日', '進め', 'さん',
+  '追加', '反映', '既存', '消失', 'ゼロ', 'ファイル', '読み戻', '記録', '結果', '期限', '実行', '完了', '報告', '修正', '更新', '作成', '整理',
+  '反映済', '最新', '内容', '本文', '着信', 'スレッド', 'Beeper', 'Drive', 'order', 'md', '済み']);
 
 function instructionTime(id) {
   const m = String(id).match(/^(\d{8})-(\d{4})-/);
@@ -38,13 +40,22 @@ function instructionBlocks(body, pc) {
   });
 }
 
-function contentWords(value) {
+function contentTokens(value) {
   return [...new Set((String(value ?? '').match(/[一-龠々〆ヵヶ]{2,}|[ァ-ヶー]{2,}|[A-Za-z0-9]{2,}/g) || [])
     .filter(word => ![...GENERIC_WORDS].some(generic => word === generic || word.startsWith(generic)) && !/^\d{3}$/.test(word)))];
 }
 
-function contentMatches(claim, block) {
-  return contentWords(claim.sentence).filter(word => block.includes(word)).length >= 2;
+export function contentWords(value) {
+  const candidates = contentTokens(value).flatMap(word => /^[一-龠々〆ヵヶ]{4,}$/.test(word)
+    ? [word, ...Array.from({ length: Math.floor(word.length / 2) }, (_, index) => word.slice(index * 2, index * 2 + 2))]
+    : [word]);
+  return [...new Set(candidates.filter(word => ![...GENERIC_WORDS].some(generic => word === generic || word.startsWith(generic))))];
+}
+
+export function contentMatches(claim, block, context = '') {
+  const sentenceWords = contentWords(claim.sentence);
+  const words = contentTokens(claim.sentence).length >= 2 ? sentenceWords : [...new Set([...sentenceWords, ...contentWords(context)])];
+  return words.filter(word => block.includes(word)).length >= 2;
 }
 
 export function chatNames(name) {
@@ -57,7 +68,7 @@ export function chatTitleMatches(title, name) {
   return chatNames(name).some(alias => value.includes(alias));
 }
 
-export async function verifyClaim(claim, { at, tags = [], deps = {} } = {}) {
+export async function verifyClaim(claim, { at, tags = [], context = '', deps = {} } = {}) {
   const atMs = Date.parse(at instanceof Date ? at.toISOString() : at);
   try {
     const targets = claim.targets || [];
@@ -70,7 +81,7 @@ export async function verifyClaim(claim, { at, tags = [], deps = {} } = {}) {
       const tag = tags.find(t => t.type === 'order' && t.pc === target.id);
       if (tag) { results.push(String(body).includes(tag.id) ? { status: 'VERIFIED', target, evidence: tag.raw, reason: '指示IDを読み戻しました' }
         : { status: 'MISSING', target, evidence: tag.raw, reason: `対象 ${target.id}: 指示IDが order にありません` }); continue; }
-      const block = instructionBlocks(body, target.id).find(item => item.time >= atMs - 90 * 60_000 && item.time <= atMs + 5 * 60_000 && contentMatches(claim, item.body));
+      const block = instructionBlocks(body, target.id).find(item => item.time >= atMs - 90 * 60_000 && item.time <= atMs + 5 * 60_000 && contentMatches(claim, item.body, context));
       results.push(block ? { status: 'VERIFIED', target, evidence: `order-${target.id}#${block.id}`, reason: '時刻と内容が一致する指示を読み戻しました' }
         : { status: 'MISSING', target, evidence: null, reason: `対象 ${target.id}: 時刻と内容が一致する指示が order にありません` });
       continue;
