@@ -87,7 +87,7 @@ export async function verifyClaim(claim, { at, tags = [], context = '', deps = {
       const tag = tags.find(t => t.type === 'order' && t.pc === target.id);
       if (tag) { results.push(String(body).includes(tag.id) ? { status: 'VERIFIED', target, evidence: tag.raw, reason: '指示IDを読み戻しました' }
         : { status: 'MISSING', target, evidence: tag.raw, reason: `対象 ${target.id}: 指示IDが order にありません` }); continue; }
-      const block = instructionBlocks(body, target.id).find(item => item.time >= atMs - 90 * 60_000 && item.time <= atMs + 5 * 60_000 && contentMatches(claim, item.body, context));
+      const block = instructionBlocks(body, target.id).find(item => item.time >= atMs - 90 * 60_000 && item.time <= atMs + 30 * 60_000 && contentMatches(claim, item.body, context));
       results.push(block ? { status: 'VERIFIED', target, evidence: `order-${target.id}#${block.id}`, reason: '時刻と内容が一致する指示を読み戻しました' }
         : { status: 'MISSING', target, evidence: null, reason: `対象 ${target.id}: 時刻と内容が一致する指示が order にありません` });
       continue;
@@ -101,7 +101,7 @@ export async function verifyClaim(claim, { at, tags = [], context = '', deps = {
           : { status: 'MISSING', target, evidence: tag.raw, reason: `対象 ${target.name}: 送信実物が条件を満たしません` }); continue;
       }
       if (!deps.searchSent) { results.push({ status: 'UNKNOWN', target, evidence: null, reason: 'Beeper 検索依存がありません' }); continue; }
-      const messages = await deps.searchSent({ name: target.name, names: chatNames(target.name), since: new Date(atMs - 90 * 60_000), until: new Date(atMs + 2 * 60_000) });
+      const messages = await deps.searchSent({ name: target.name, names: chatNames(target.name), since: new Date(atMs - 90 * 60_000), until: new Date(atMs + 30 * 60_000) });
       const sent = messages?.find(m => m.isSender === true && (!m.title || chatTitleMatches(m.title, target.name)));
       results.push(sent ? { status: 'VERIFIED', target, evidence: sent.id, reason: '送信実物を検索しました' }
         : { status: 'MISSING', target, evidence: null, reason: `対象 ${target.name}: 送信実物がありません` });

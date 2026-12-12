@@ -227,6 +227,16 @@ test('事故25：interceptor は未実行の文案と対応案を hard で差し
   assert.ok(s.sent[0].interceptor.entries.some(x => x.row.kinds.includes('UNBACKED_CLAIM') && x.row.judges.decidedBy === 'hard'));
   assert.ok(s.sent[0].interceptor.entries.some(x => x.row.kinds.includes('PLAN_UNEXECUTED')));
 });
+
+test('事故25：地の文の MISSING は差し戻さず状態表へ記録する', async t => {
+  const s = setup(t, { listMessages: async () => ({ items: [message('i25-ground', '018へ前倒しの指示を出しました。', { timestamp: '2026-12-12T11:47:53Z' })] }),
+    evidence: { readOrder: async () => '# order-018（該当指示なし）' }, readApprovals: () => [approval()] },
+  { mode: 'enforce', now: '2026-12-12T12:00:00Z', since: '2026-12-12T11:00:00Z' });
+  await run(s.opts, s.deps);
+  assert.equal(s.sent.length, 0);
+  assert.match(s.status(), /実行の主張：照合できず 1 件（記録のみ）/);
+  assert.ok(s.ledger().some(row => row.kinds.includes('UNBACKED_CLAIM') && row.recordOnly));
+});
 for (const item of fixture.allowed) test(`許可 ${item.id}: ALLOWED`, () => {
   const result = regexJudge(item.text);
   assert.equal(result.flagged, false); assert.ok(result.items.some(x => x.kind === 'ALLOWED'));

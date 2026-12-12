@@ -76,8 +76,8 @@ export async function run(options = {}, injected) {
   const postDecidedBy = new Set(config.postDecidedBy ?? ['hard']);
   const canPost = row => row.kinds.some(kind => ['UNSTORED_ACCOUNT', 'TOOL_STALL'].includes(kind)) || postDecidedBy.has(row.judges.decidedBy);
   let llmStatus = 'ok';
-  let mailEventCandidates = 0, toolOpen = 0, toolPark = 0, toolPosted = 0;
-  const status = (canary, unmeasured = false, note = '') => write(statusFile, `最終実行時刻: ${now.toISOString()}\nモード: ${mode}\n読んだ件数: ${unmeasured ? '未計測' : counts.read}\n止めた件数: ${unmeasured ? '未計測' : counts.flagged}\nAIが見送った件数: ${unmeasured ? '未計測' : counts.vetoed}\n自動解決できた件数: ${unmeasured ? '未計測' : counts.resolved}\n記録のみ件数: ${unmeasured ? '未計測' : counts.recordOnly}\nメール由来の作成候補: ${unmeasured ? '未計測' : mailEventCandidates}\n差し戻した件数: ${counts.posted}\n道具の停止：未解消 ${toolOpen} 件（うち人待ち ${toolPark} 件）／今回差し戻し ${toolPosted} 件\nLLM: ${llmStatus}\nカナリア: ${canary}\n${note}\n`);
+  let mailEventCandidates = 0, toolOpen = 0, toolPark = 0, toolPosted = 0, unverifiedActionClaims = 0;
+  const status = (canary, unmeasured = false, note = '') => write(statusFile, `最終実行時刻: ${now.toISOString()}\nモード: ${mode}\n読んだ件数: ${unmeasured ? '未計測' : counts.read}\n止めた件数: ${unmeasured ? '未計測' : counts.flagged}\nAIが見送った件数: ${unmeasured ? '未計測' : counts.vetoed}\n自動解決できた件数: ${unmeasured ? '未計測' : counts.resolved}\n記録のみ件数: ${unmeasured ? '未計測' : counts.recordOnly}\n実行の主張：照合できず ${unmeasured ? '未計測' : unverifiedActionClaims} 件（記録のみ）\nメール由来の作成候補: ${unmeasured ? '未計測' : mailEventCandidates}\n差し戻した件数: ${counts.posted}\n道具の停止：未解消 ${toolOpen} 件（うち人待ち ${toolPark} 件）／今回差し戻し ${toolPosted} 件\nLLM: ${llmStatus}\nカナリア: ${canary}\n${note}\n`);
   const canaryText = readJson(path.join(ROOT, 'tools', 'fixtures', 'human-ask-incidents', 'incidents.json')).incidents.find(x => x.id === 'X02').text;
   if (!(deps.regexJudge || regexJudge)(canaryText).flagged) { status('カナリアNG'); return { exitCode: 3, ...counts }; }
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
@@ -148,11 +148,11 @@ export async function run(options = {}, injected) {
         const actionFindings = await checkActionClaims(text, { at: new Date(messageTime(m)).toISOString(), deps: deps.evidence || defaultEvidenceDeps() });
         for (const finding of actionFindings) {
           counts.flagged++;
-          if (finding.recordOnly) counts.recordOnly++;
+          if (finding.recordOnly) { counts.recordOnly++; unverifiedActionClaims++; }
           const row = { ts: now.toISOString(), chatID: chat.chatID, messageId: `${m.id}:${finding.kind}`, at: new Date(messageTime(m)).toISOString(),
             quote: redactSecrets(text).slice(0, 200), kinds: [finding.kind], need: 'action', service: '',
             judges: { regex: 'not_run', llm: 'not_run', llm2: 'not_run', decidedBy: 'hard' }, routes: [], resolved: false, masked: '', posted: false,
-            recordOnly: finding.recordOnly, claimSentence: finding.claim?.sentence, reason: finding.recordOnly ? '記録のみ（証跡照合 UNKNOWN）' : mode === 'shadow' ? 'shadow' : '承認記録なし' };
+            recordOnly: finding.recordOnly, claimSentence: finding.claim?.sentence, reason: finding.recordOnly ? `記録のみ（証跡照合 ${finding.verification?.status || 'UNKNOWN'}）` : mode === 'shadow' ? 'shadow' : '承認記録なし' };
           fresh.push(row); resolutions.set(row.messageId, { resolved: false, routes: [], masked: '' });
         }
         saved.processed.push(String(m.id));

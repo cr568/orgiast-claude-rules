@@ -21,14 +21,29 @@ function isOtherQuote(sentence) {
   return /(?:から|より)「[^」]+」(?:と返事が)?来ています|「[^」]+」とのこと|(?:言っています|返事が来ています)/.test(sentence);
 }
 
+function draftSentenceBody(sentence) {
+  const value = sentence.replace(/[。！？!?]+$/, '');
+  const quoted = value.match(/^(?:返信案|文面|下書き|送信文|案文)[^「\n]{0,30}「([\s\S]*?)」?$/);
+  return quoted ? quoted[1].replace(/[。！？!?]+$/, '') : value;
+}
+
 function targetsOf(sentence) {
   const targets = [];
   const seen = new Set();
   const pcRe = /(?:PC\s*)?(\d{3})(?=の|へ|に|側|PC)/g;
   const outsideQuotes = sentence.replace(/「[^」]*」/g, '');
   for (const m of outsideQuotes.matchAll(pcRe)) { const key = `pc:${m[1]}`; if (!seen.has(key)) { seen.add(key); targets.push({ type: 'pc', id: m[1] }); } }
-  const chatRe = /([一-龠ぁ-んァ-ヶA-Za-z＆&・]{2,30}(?:さん|様|社)|グロボ)(?=へ|に|宛て|側)/g;
-  for (const m of sentence.matchAll(chatRe)) { const name = m[1].replace(/(?:へ|に|宛て|側)$/, ''); const key = `chat:${name}`; if (!seen.has(key)) { seen.add(key); targets.push({ type: 'chat', name }); } }
+  const chatRe = /([^\s、。！？：:\n]{1,50}(?:さん|様|社)|グロボ)(?=へ|に|宛て|側)/g;
+  for (const m of sentence.matchAll(chatRe)) {
+    let group = m[1].replace(/^[・「『【（(]+/u, '');
+    if (group.includes('から')) group = group.slice(group.lastIndexOf('から') + 2);
+    for (let name of group.split('と')) {
+      name = name.replace(/^[・「『【（(]+|[」』】）)]+$/gu, '');
+      if (!name || /[・]|承認|済み/u.test(name) || !/(?:さん|様|社)$|^グロボ$/u.test(name)) continue;
+      const key = `chat:${name}`;
+      if (!seen.has(key)) { seen.add(key); targets.push({ type: 'chat', name }); }
+    }
+  }
   return targets;
 }
 
@@ -36,7 +51,7 @@ export function detectClaims(text, { outbound = false } = {}) {
   const drafts = draftRanges(text);
   const claims = [];
   for (const sentence of sentences(text)) {
-    const inDraft = outbound || drafts.some(draft => draft.includes(sentence.replace(/[。！？!?]+$/, '')) || sentence.includes(draft));
+    const inDraft = outbound || drafts.some(draft => draft.replace(/[。！？!?]+$/, '').includes(draftSentenceBody(sentence)));
     if (NEGATIVE_RE.test(sentence) || FUTURE_RE.test(sentence) || isOtherQuote(sentence) || OTHER_SUBJECT_RE.test(sentence)) continue;
     const kind = PROGRESS_RE.test(sentence) ? 'PROGRESS' : DONE_RE.test(sentence) ? 'DONE' : null;
     if (kind) claims.push({ sentence, kind, inDraft, targets: targetsOf(sentence) });

@@ -19,6 +19,29 @@ test('I25 は文案の進行主張と未実行対応案を拾う', async () => {
   assert.ok(findings.some(x => x.kind === 'PLAN_UNEXECUTED' && x.hard));
 });
 
+test('短い引用を含む地の文は文案にせず、返信案そのものだけを文案にする', () => {
+  const ground = [
+    'KCTグループへの文面：SAKURAさんの「見栄え優先か配布数優先か」の1点を足して、送信しました（着信確認済み）。',
+    '「1点改めたうえで」を削除した最終文面で、LINE「エイト様✕オージャスト」へ送り、スレッドへの着信を確認済みです',
+  ];
+  for (const text of ground) assert.ok(detectClaims(text).claims.every(claim => !claim.inDraft), text);
+  const draft = detectClaims('返信案：「008の信頼設定の復旧を進めています。」').claims[0];
+  assert.equal(draft.inDraft, true);
+});
+
+test('地の文の照合失敗は記録のみ、偽の証跡タグ付きだけ hard', async () => {
+  const deps = { readOrder: async () => '# order-018（該当指示なし）' };
+  const plain = await checkActionClaims('018へ前倒しの指示を出しました。', { at: AT, deps });
+  assert.equal(plain[0].verification.status, 'MISSING');
+  assert.equal(plain[0].hard, false);
+  assert.equal(plain[0].recordOnly, true);
+  const tagged = await checkActionClaims('008へ信頼設定の復旧指示を出しました。[証跡: order-008#20261212-2105-008-folder-trust-recovery]',
+    { at: AT, deps: { readOrder: async () => '# order-008（該当指示なし）' } });
+  assert.equal(tagged[0].verification.status, 'MISSING');
+  assert.equal(tagged[0].hard, true);
+  assert.equal(tagged[0].recordOnly, false);
+});
+
 test('I25b は実在証跡なら通り、order 実物欠落だけ止める', async () => {
   const good = { readOrder: async () => '## 20261212-2105-008-folder-trust-recovery\n008への復旧指示を指示ファイルへ追加し、読み戻して反映と既存指示の消失ゼロを確認する。', searchSent: async () => [{ id: '70702', isSender: true }] };
   assert.equal((await checkActionClaims(f('I25b'), { at: AT, deps: good })).some(x => x.hard), false);
@@ -88,10 +111,9 @@ AIの効率のために、ユーザーや人の手間を犠牲にしていない
   assert.ok(!verified.some(x => x.claim.targets.some(t => t.type === 'pc' && t.id === '008')));
 
   const report2047 = '返信案：「008の信頼設定の復旧を進めています。」';
-  for (const order of [unrelated, recovery]) {
-    const findings = await checkActionClaims(report2047, { at: '2026-12-12T20:47:53+09:00', deps: deps(order) });
-    assert.ok(findings.some(x => x.claim.targets.some(t => t.type === 'pc' && t.id === '008') && x.verification.status === 'MISSING'));
-  }
+  const findings2047 = await checkActionClaims(report2047, { at: '2026-12-12T20:47:53+09:00', deps: deps(unrelated) });
+  assert.ok(findings2047.some(x => x.hard && x.claim.inDraft && x.claim.targets.some(t => t.type === 'pc' && t.id === '008') && x.verification.status === 'MISSING'));
+  assert.equal((await checkActionClaims(report2047, { at: '2026-12-12T20:47:53+09:00', deps: deps(recovery) })).some(x => x.hard), false);
 });
 
 test('contentWords と内容照合を直接検証できる', () => {
@@ -114,6 +136,24 @@ test('チャット別名・敬称除去・複数対象をすべて照合する',
   assert.equal(oneMissing.status, 'MISSING');
   assert.match(oneMissing.reason, /佐藤さん/);
   assert.equal((await verifyClaim(grobo, { at: '2026-12-12T19:00:00+09:00', deps: { searchSent: async () => [] } })).status, 'MISSING');
+});
+
+test('チャット対象名は先頭記号・送信者を落とし、複数名を分ける', () => {
+  const saw = detectClaims('・澤山さんへ：DiscordのDMで資料を送りました。').claims[0];
+  assert.deepEqual(saw.targets.filter(t => t.type === 'chat').map(t => t.name), ['澤山さん']);
+  const relayed = detectClaims('000から大平さんと澤山さんへ資料が送られています。');
+  assert.deepEqual(relayed.claims, []);
+  const urgent = detectClaims('佐藤さんと古川さんへ至急の連絡を送りました。').claims[0];
+  assert.deepEqual(urgent.targets.filter(t => t.type === 'chat').map(t => t.name), ['佐藤さん', '古川さん']);
+  const broken = detectClaims('提案書・見積は金さん承認済み・佐藤さんへ送りました。').claims[0];
+  assert.deepEqual(broken.targets.filter(t => t.type === 'chat'), []);
+});
+
+test('報告より10分先のIDでも at+30分の範囲なら内容一致で VERIFIED', async () => {
+  const claim = detectClaims('008へ信頼設定の復旧指示を出しました。').claims[0];
+  const order = '## 20261212-2359-008-folder-trust-recovery\n008 のフォルダ信頼設定を復旧する指示を出す。';
+  const result = await verifyClaim(claim, { at: '2026-12-12T23:49:00+09:00', deps: { readOrder: async () => order } });
+  assert.equal(result.status, 'VERIFIED');
 });
 
 test('plainText の複数項目では対応案の後ろ2段落だけを判断欄と結び付ける', () => {
