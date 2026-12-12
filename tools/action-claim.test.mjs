@@ -20,7 +20,7 @@ test('I25 は文案の進行主張と未実行対応案を拾う', async () => {
 });
 
 test('I25b は実在証跡なら通り、order 実物欠落だけ止める', async () => {
-  const good = { readOrder: async () => '## 20261212-2105-008-folder-trust-recovery', searchSent: async () => [{ id: '70702', isSender: true }] };
+  const good = { readOrder: async () => '## 20261212-2105-008-folder-trust-recovery\n008への復旧指示を指示ファイルへ追加し、読み戻して反映と既存指示の消失ゼロを確認する。', searchSent: async () => [{ id: '70702', isSender: true }] };
   assert.equal((await checkActionClaims(f('I25b'), { at: AT, deps: good })).some(x => x.hard), false);
   const bad = await checkActionClaims(f('I25b'), { at: AT, deps: { ...good, readOrder: async () => '# order-008（指示なし）' } });
   assert.ok(bad.some(x => x.claim.targets.some(t => t.type === 'pc' && t.id === '008') && x.verification.status === 'MISSING'));
@@ -37,6 +37,57 @@ test('I25c はタグの指示IDを実物照合し、送信前にタグを除け�
 test('I25n は送信実在なら止めない', async () => {
   const findings = await checkActionClaims(f('I25n'), { at: '2026-12-12T21:03:20+09:00', deps: { searchSent: async () => [{ id: '70715', isSender: true }] } });
   assert.equal(findings.some(x => x.hard), false);
+});
+
+test('タグなし order は時刻内の別件では通さず、内容も一致する指示だけ通す', async () => {
+  const unrelated = `
+## 指示 20261212-2030-008-cheap-ai-offload-fix
+指示実行のうち定型・大量処理を、起動経路（ポーラーとランチャー）に組み込む。設定として移植すること。
+---
+## 指示 20261212-2100-008-kct-remaining-items
+KCT の残項目を整理し、関係者への連絡を終えること。
+`;
+  const recovery = `${unrelated}\n## 指示 20261212-2105-008-folder-trust-recovery（2026-12-12 21:00 ふわ発行）\n008 のフォルダ信頼設定（folder wasn't trusted）を復旧し、再開すること`;
+  const claim2047 = detectClaims('返信案：「008の信頼設定の復旧を進めています。」').claims[0];
+  assert.equal((await verifyClaim(claim2047, { at: '2026-12-12T20:47:53+09:00', deps: { readOrder: async () => unrelated } })).status, 'MISSING');
+  const claim2100 = detectClaims('008へのフォルダ信頼設定の復旧指示を配置し、再開を確認済みです。').claims[0];
+  assert.equal((await verifyClaim(claim2100, { at: AT, deps: { readOrder: async () => unrelated } })).status, 'MISSING');
+  assert.equal((await verifyClaim(claim2100, { at: AT, deps: { readOrder: async () => recovery } })).status, 'VERIFIED');
+});
+
+test('チャット別名・敬称除去・複数対象をすべて照合する', async () => {
+  const sent = [
+    { id: 'g1', title: 'Grok Bot', isSender: true },
+    { id: 's1', title: '佐藤優奈　確認DMへ', isSender: true },
+  ];
+  const deps = { searchSent: async () => sent };
+  const grobo = detectClaims('グロボへ伝えました。').claims[0];
+  assert.equal((await verifyClaim(grobo, { at: '2026-12-12T21:03:20+09:00', deps })).status, 'VERIFIED');
+  const both = detectClaims('佐藤さんへの返信：復旧指示とグロボへの依頼が済んだ事実に合わせて文面を直して送り、着信を確認済みです').claims[0];
+  assert.equal((await verifyClaim(both, { at: AT, deps })).status, 'VERIFIED');
+  const oneMissing = await verifyClaim(both, { at: AT, deps: { searchSent: async () => sent.slice(0, 1) } });
+  assert.equal(oneMissing.status, 'MISSING');
+  assert.match(oneMissing.reason, /佐藤さん/);
+  assert.equal((await verifyClaim(grobo, { at: '2026-12-12T19:00:00+09:00', deps: { searchSent: async () => [] } })).status, 'MISSING');
+});
+
+test('plainText の複数項目では対応案の後ろ2段落だけを判断欄と結び付ける', () => {
+  const text = `見出し1
+
+事実：一件目
+
+対応案：一件目を実施する
+
+判断が要る点：金さんの承認が必要
+
+見出し2
+
+事実：二件目
+
+対応案：二件目を実施する
+
+判断が要る点：なし`;
+  assert.deepEqual(detectUnexecutedPlans(text).map(x => x.item), ['二件目を実施する']);
 });
 
 test('未来形・他者発言・否定した未実行は claim にしない', () => {

@@ -25,7 +25,8 @@ function targetsOf(sentence) {
   const targets = [];
   const seen = new Set();
   const pcRe = /(?:PC\s*)?(\d{3})(?=の|へ|に|側|PC)/g;
-  for (const m of sentence.matchAll(pcRe)) { const key = `pc:${m[1]}`; if (!seen.has(key)) { seen.add(key); targets.push({ type: 'pc', id: m[1] }); } }
+  const outsideQuotes = sentence.replace(/「[^」]*」/g, '');
+  for (const m of outsideQuotes.matchAll(pcRe)) { const key = `pc:${m[1]}`; if (!seen.has(key)) { seen.add(key); targets.push({ type: 'pc', id: m[1] }); } }
   const chatRe = /([一-龠ぁ-んァ-ヶA-Za-z＆&・]{2,30}(?:さん|様|社)|グロボ)(?=へ|に|宛て|側)/g;
   for (const m of sentence.matchAll(chatRe)) { const name = m[1].replace(/(?:へ|に|宛て|側)$/, ''); const key = `chat:${name}`; if (!seen.has(key)) { seen.add(key); targets.push({ type: 'chat', name }); } }
   return targets;
@@ -47,15 +48,31 @@ function hasDue(value) { return /(?:明日|本日|次回|\d{1,2}[時:：]|\d{1,2
 
 export function detectUnexecutedPlans(text) {
   const value = String(text ?? '').replace(/\r/g, '');
-  const chunks = value.split(/(?=^\s*(?:\d+[.．)]|[①-⑳])\s*)/m);
+  const numbered = /^\s*(?:\d+[.．)]|[①-⑳])\s*/m.test(value);
+  const chunks = numbered ? value.split(/(?=^\s*(?:\d+[.．)]|[①-⑳])\s*)/m) : [value];
   const out = [];
   for (const chunk of chunks) {
-    if (!/(?:判断が要る点\s*[：:]\s*なし|判断は不要|金さんに今お願いすることはありません)/.test(chunk)) continue;
-    const line = chunk.split('\n').find(x => /^\s*対応案\s*[：:]/.test(x));
-    if (!line || hasDue(line)) continue;
-    const plan = line.replace(/^\s*対応案\s*[：:]\s*/, '').trim();
-    const verifiedDone = detectClaims(chunk).claims.some(c => c.kind === 'DONE' && /\[証跡[：:]/.test(c.sentence));
-    if (!verifiedDone) out.push({ sentence: line.trim(), item: plan });
+    if (numbered) {
+      if (!/(?:判断が要る点\s*[：:]\s*なし|判断は不要|金さんに今お願いすることはありません)/.test(chunk)) continue;
+      const line = chunk.split('\n').find(x => /^\s*対応案\s*[：:]/.test(x));
+      if (!line || hasDue(line)) continue;
+      const plan = line.replace(/^\s*対応案\s*[：:]\s*/, '').trim();
+      const verifiedDone = detectClaims(chunk).claims.some(c => c.kind === 'DONE' && /\[証跡[：:]/.test(c.sentence));
+      if (!verifiedDone) out.push({ sentence: line.trim(), item: plan });
+      continue;
+    }
+    const paragraphs = chunk.split(/\n\s*\n/.test(chunk) ? /\n\s*\n/ : /\n/).map(p => p.trim()).filter(Boolean);
+    for (let i = 0; i < paragraphs.length; i += 1) {
+      const line = paragraphs[i].split('\n').find(x => /^\s*対応案\s*[：:]/.test(x));
+      if (!line || hasDue(line)) continue;
+      const following = paragraphs.slice(i + 1, i + 3);
+      const decisionIndex = following.findIndex(p => /(?:判断が要る点\s*[：:]\s*なし|判断は不要|金さんに今お願いすることはありません)/.test(p));
+      if (decisionIndex < 0 || following.slice(0, decisionIndex).some(p => /^\s*対応案\s*[：:]/m.test(p))) continue;
+      const scope = [paragraphs[i], ...following.slice(0, decisionIndex + 1)].join('\n\n');
+      const plan = line.replace(/^\s*対応案\s*[：:]\s*/, '').trim();
+      const verifiedDone = detectClaims(scope).claims.some(c => c.kind === 'DONE' && /\[証跡[：:]/.test(c.sentence));
+      if (!verifiedDone) out.push({ sentence: line.trim(), item: plan });
+    }
   }
   return out;
 }

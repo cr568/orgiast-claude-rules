@@ -78380,6 +78380,7 @@ event-shop-inquiry-triage.mjs の「顧客待ち・追客候補」は送信済�
 - 判断の要らない社内作業（PCへの指示・グロボへの依頼・社内の人への返信）は、報告より先に実行する。
 - 報告は「実行済み（証跡つき）」と「未実行（理由：承認待ちなど）」に分け、返信案には実行済みの事実だけを書く。
 - 「読み戻し確認済み」は自己申告で終わらせず、`[証跡: order-<PC>#<指示ID>]` または `[証跡: beeper#<id>]` を付け、`ai-ask-interceptor` が実物で照合する。緊急停止は `UNBACKED_CLAIM_GATE=off`。
+- タグが無い場合は、時刻と内容の両方が合う指示・送信だけを証跡とみなす。
 
 ### ふわ→金さんのチャットは機械が読み、依頼・断念・丸投げを差し戻す（ai-ask-interceptor）
 `tools/ai-ask-interceptor.mjs run` が毎分、ふわの依頼・断念・丸投げ・未確認の推測を判定し、`need-resolver` で経路を先に当たり、結果を `gb-reports/human-ask-intercepts/` に記録する。
