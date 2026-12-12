@@ -57,8 +57,13 @@ KCT の残項目を整理し、関係者への連絡を終えること。
 
 test('手続き語を主題とせず、短い主張は発言全体の主題で order と照合する', async () => {
   const unrelated = `
-## 指示 20261212-2030-008-cheap-ai-offload-fix
-安いAIへの切り出し結果を usage-008.md のモデル記録へ追加し反映する。既存ファイルを更新して完了を報告すること。
+## 指示 20261212-2030-008-cheap-ai-offload-fix（2026-12-12 20:30 ふわ配置・金さんの指摘を受けて）
+指示ID: 20261212-2030-008-cheap-ai-offload-fix
+008の安いAIレーンは設定されているが、指示実行（Claude Code本体の作業）の振り分けには使われていない。
+やること：
+1. 指示実行のうち定型・大量処理（要約・抽出・分類・下書き・一覧化・読み取り集計）を、実行前に安いAIレーン（llm-ask／cheap-code／ふわレーン）へ振り分けるよう、008の起動経路（ポーラーとランチャー）に組み込むこと。指示文で頼む形ではなく、015で実績のある構成（起動時に振り分け判定を行い、結果を model-usage.jsonl と executor-usage.jsonl へ記録する形）を設定として移植すること。
+2. 振り分けの判定と結果を usage-008.md のモデル記録へ反映すること（lane未記録を無くす）。
+3. 完了条件：適用後24時間の記録で「指示実行のうち安いAIへ回した割合」と「lane未記録の件数」を summary-008.md へ記録すること。
 ---
 ## 指示 20261212-2100-008-kct-remaining-items
 KCT の残項目を整理し、チェックリスト確定版へ反映する。最新内容をファイルへ記録し、実行結果を報告すること。
@@ -73,10 +78,13 @@ KCT の残項目を整理し、チェックリスト確定版へ反映する。�
 グロボへ：Beeperで「008のPCの状態確認と、フォルダ信頼設定の復旧を試してほしい」と送り、スレッドの最新として着信を確認済みです
 
 佐藤さんへの返信：復旧指示とグロボへの依頼が済んだ事実に合わせて文面を直して送り、着信を確認済みです`;
+  const reportWithSelfCheck = `${report2100}
+
+AIの効率のために、ユーザーや人の手間を犠牲にしていないか？ → していました。実行前の文面を出したことで、金さんに確認の手間が2回かかりました。`;
   const deps = body => ({ readOrder: async () => body, searchSent: async () => [{ id: 'sent', isSender: true }] });
-  const missing = await checkActionClaims(report2100, { at: AT, deps: deps(unrelated) });
+  const missing = await checkActionClaims(reportWithSelfCheck, { at: AT, deps: deps(unrelated) });
   assert.ok(missing.some(x => x.claim.targets.some(t => t.type === 'pc' && t.id === '008') && x.verification.status === 'MISSING'));
-  const verified = await checkActionClaims(report2100, { at: AT, deps: deps(recovery) });
+  const verified = await checkActionClaims(reportWithSelfCheck, { at: AT, deps: deps(recovery) });
   assert.ok(!verified.some(x => x.claim.targets.some(t => t.type === 'pc' && t.id === '008')));
 
   const report2047 = '返信案：「008の信頼設定の復旧を進めています。」';

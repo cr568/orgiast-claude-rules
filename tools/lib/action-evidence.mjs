@@ -14,7 +14,10 @@ function timeOf(message) { return Date.parse(message?.timestamp || message?.at |
 const aliases = JSON.parse(fs.readFileSync(new URL('../../config/action-claim-aliases.json', import.meta.url), 'utf8'));
 const GENERIC_WORDS = new Set(['PC', '指示', '依頼', '連絡', '返信', '送信', '配置', '登録', '共有', '確認', '対応', '作業', '状態', '本日', '進め', 'さん',
   '追加', '反映', '既存', '消失', 'ゼロ', 'ファイル', '読み戻', '記録', '結果', '期限', '実行', '完了', '報告', '修正', '更新', '作成', '整理',
-  '反映済', '最新', '内容', '本文', '着信', 'スレッド', 'Beeper', 'Drive', 'order', 'md', '済み']);
+  '反映済', '最新', '内容', '本文', '着信', 'スレッド', 'Beeper', 'Drive', 'order', 'md', '済み', '設定', 'AI', '全部', '実物', '事実',
+  '文面', '照合', '順番', '正直', '時点', '指摘', '見回', '検知', '下書', '効率', 'ユーザー', '手間', '犠牲', '佐藤']);
+
+const SELF_CHECK_PARAGRAPH_RE = /^AIの効率のために、ユーザーや人の手間を犠牲にしていないか？[^\n]*(?:\n(?!\s*\n)[^\n]*)*/gmu;
 
 function instructionTime(id) {
   const m = String(id).match(/^(\d{8})-(\d{4})-/);
@@ -42,7 +45,7 @@ function instructionBlocks(body, pc) {
 
 function contentTokens(value) {
   return [...new Set((String(value ?? '').match(/[一-龠々〆ヵヶ]{2,}|[ァ-ヶー]{2,}|[A-Za-z0-9]{2,}/g) || [])
-    .filter(word => ![...GENERIC_WORDS].some(generic => word === generic || word.startsWith(generic)) && !/^\d{3}$/.test(word)))];
+    .filter(word => ![...GENERIC_WORDS].some(generic => word === generic || word.startsWith(generic)) && !/^\d+$/.test(word)))];
 }
 
 export function contentWords(value) {
@@ -54,8 +57,11 @@ export function contentWords(value) {
 
 export function contentMatches(claim, block, context = '') {
   const sentenceWords = contentWords(claim.sentence);
-  const words = contentTokens(claim.sentence).length >= 2 ? sentenceWords : [...new Set([...sentenceWords, ...contentWords(context)])];
-  return words.filter(word => block.includes(word)).length >= 2;
+  const contextWithoutTemplate = String(context ?? '').replace(SELF_CHECK_PARAGRAPH_RE, '');
+  const contextWithoutNames = contextWithoutTemplate.replace(/[一-龠々〆ヵヶ]{2,}(?=さん)/gu, '');
+  const words = [...new Set([...sentenceWords, ...contentWords(contextWithoutNames)])];
+  const matches = words.filter(word => block.includes(word));
+  return matches.length >= 2 && sentenceWords.some(word => block.includes(word));
 }
 
 export function chatNames(name) {
