@@ -280,10 +280,10 @@ test('ネイティブ書き込み probe の一過性失敗は再試行で吸収�
   const h=fixture(t);let calls=0;const opts={home:h,now,platform:'win32',listWsl:()=>'',nativeWriteProbe:async()=>{calls++;return calls===1?{code:1,text:'起動失敗'}:{code:0};},probe:async()=>({code:0,text:'PONG'}),notify:async()=>({delivered:'dm'})};
   const r=await laneDoctorProbe(opts);assert.equal(calls,2);assert.equal(r.lanes.codex.alive,true);assert.equal(r.lanes.codex.reason,'native_ok');assert.equal(r.deadNeedsUser.filter(x=>x.provider==='codex').length,0);
 });
-test('ネイティブ書き込み probe のタイムアウトは再試行せず物理操作を通知しない',async t=>{
+test('ネイティブ書き込み probe のタイムアウトは再試行せず物理操作を通知する',async t=>{
   const h=fixture(t);let calls=0;const sent=[];
   const r=await laneDoctorProbe({home:h,now,platform:'win32',providers:['codex'],listWsl:()=>'',nativeWriteProbe:async()=>{calls++;return {code:1,timedOut:true,text:'タイムアウト(180s)'};},probe:async()=>({code:0,text:'PONG'}),notify:async text=>{sent.push(text);return {delivered:'dm'};}});
-  assert.equal(calls,1);assert.equal(r.lanes.codex.reason,'probe_failed:timeout');assert.equal(r.lanes.codex.userFix,undefined);assert.ok(sent.every(text=>!text.includes('wsl')));
+  assert.equal(calls,1);assert.equal(r.lanes.codex.reason,'dead:physical_operation');assert.match(r.lanes.codex.userFix,/管理者権限.*WSL サービス.*再起動/);assert.ok(sent.some(text=>text.includes('WSL')));
 });
 test('ネイティブ書き込み probe は全失敗本文を残す',async t=>{
   const h=fixture(t);let calls=0;
