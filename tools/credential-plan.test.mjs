@@ -20,9 +20,9 @@ test('正本の置換節は指定原稿と一致し、統合したrule-blockの�
   const master = fs.readFileSync(new URL('../RULES-MASTER.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const start = master.indexOf('### パスワードは、サイトに触る前に「段取り表」を作ってから扱う');
   assert.ok(start >= 0);
-  // 指示で渡された rule-section.md の原稿（6946 bytes、LF）のハッシュ。
-  assert.equal(createHash('sha256').update(Buffer.from(master.slice(start)).subarray(0, 6946)).digest('hex'),
-    'f14640484e18bbfbf80959115a17e82fc1446ee66c2656f06194801163177e8e');
+  // 指示で渡された rule-section.md の原稿（9804 bytes、LF）のハッシュ。
+  assert.equal(createHash('sha256').update(Buffer.from(master.slice(start)).subarray(0, 9804)).digest('hex'),
+    'eae9b3c2242b81912bbe81f257a151f861e3dec486a447665f340046d4d25175');
   assert.doesNotMatch(master, /^### AI が外部アカウントを作ったら/m);
   for (const id of ['fbb629243116f717', 'e30c309a9ce3b564', 'bf18c5a09aeaac39', '6aefa5e70259c98a']) {
     assert.ok(master.includes(`<a id="rule-${id}"></a>\n<!-- rule-block:${id} -->`));
