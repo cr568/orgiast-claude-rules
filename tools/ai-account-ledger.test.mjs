@@ -10,6 +10,13 @@ import { main } from './ai-account-ledger.mjs';
 
 const config = { stores: ['secure-vault', '1password'], ledgerDirs: [] };
 const complete = { service: 'Beds24', domain: 'beds24.com', username: 'testowner01', createdBy: 'ふわ', createdAt: '2026-12-12T13:09:48+09:00', store: 'secure-vault', storedAt: '2026-12-12T13:10:00+09:00', storeProof: '一覧に1件', freshSigninAt: '2026-12-12T13:11:00+09:00', freshSigninContext: '新しいブラウザで保存ログインだけで成功' };
+
+test('mail-reset は受信箱を保存の証拠に含め、既存の完全性検査も維持する', () => {
+  const card = { ...complete, store: 'mail-reset', storeProof: 'lahaina.ushimado@gmail.com で再設定メールを確認' };
+  assert.equal(validateCard(card).complete, true);
+  assert.ok(validateCard({ ...card, storeProof: '再設定メールを確認' }).problems.includes('mail-reset の保存の証拠に受信箱が無い'));
+  assert.equal(validateCard({ ...card, freshSigninAt: '' }).complete, false);
+});
 function temp(t) { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'account-ledger-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; }
 
 test('台帳の完全性・保存の証拠・時刻順・状態を検証する', () => {

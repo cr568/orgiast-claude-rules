@@ -31,6 +31,7 @@ export function validateCard(card, config = loadAccountConfig()) {
   const forbidden = [...(card.secretKeys || []), ...Object.keys(card).filter(k => k !== 'secretKeys' && secretKey(k)), ...Object.keys(card.extra || {}).filter(secretKey)];
   for (const key of new Set(forbidden)) problems.push(`秘密の値を台帳に書いている（キー名: ${key}）`);
   const status = card.status || 'active';
+  if (card.store === 'mail-reset' && !String(card.storeProof || '').includes('@')) problems.push('mail-reset の保存の証拠に受信箱が無い');
   if (!['active', 'not-ai-created', 'abandoned'].includes(status)) problems.push('状態が不正');
   if (status === 'abandoned' && !(card.storeProof || card.reason || card.extra?.reason)) missing.push('保存の証拠または理由');
   if (status === 'active') {
