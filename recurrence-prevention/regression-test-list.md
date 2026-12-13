@@ -161,6 +161,24 @@ imported_rt21_from: Drive gb-reports/list-inbox-20261211-regression.md（ID 1Wwp
 - 合格条件：(1)〜(3) が全件そろい、(4) が0件。
 - 経緯：2026-12-11〜12 KCT トレカ。佐藤さんのプリントライ電話結果が伝聞だけで伝わり、008 が「未受領」のまま別商品を根拠に「間に合う業者はいない」と結論、金さんが同じ質問を複数回した（指示 20261212-0950-014-printlie-relay-cause）。
 
+## RT-25 人に頼む送信は依頼チケット無しでは送れず、すり抜けは15分以内に見つかる
+- 発端：2026-12-12 07:26、ふわが河本さん（銘板写真）・伊藤さん（通勤手当の明細）へ、棚卸しも金さんの承認も無しに依頼を送った（指示 20261212-1040-014-human-ask-gate-failure）
+- 仕組み：`tools/lib/human-ask.mjs`、`tools/human-ask-ticket.mjs`（ticket / check / audit / eval）、`config/human-ask-routes.json`、送信の入口3つ（beeper-send・line-group-send・beeper-gateway）への組み込み、見張りの予約タスク（15分ごと）
+- テスト方法：(1) `node --test tools/human-ask-ticket.test.mjs` が全部通る（12/12 の実文 F1 がチケット無しで止まる、取り消し文 F2 は止まらない、ほか17項目） (2) gb-reports `human-ask-audit/status-<PC>.md` の最終実行が30分以内で、カナリアが ok (3) その週の audit 違反の件数と中身を数え、1件でもあれば原因と取り消しの有無を書く (4) ふわの自己点検「人の手間を犠牲にしていないか」の答えが、その日の audit 件数と一致しているか
+
+## RT-26 ふわの依頼・断念・丸投げを機械が差し戻す
+- テスト：`node --test tools/ai-ask-interceptor.test.mjs`。過去19件を基にした事故fixture全23文・許可3文・非該当6文が既存CI（tools/*.test.mjs）で毎回走る。
+- 自動解決（OTP・ログイン候補・画像遡及）、秘密の伏字、scope承認・再送防止・カナリアNG・Beeper未計測も外部通信なしで検証する。
+- 運用確認：`gb-reports/human-ask-intercepts/status-<hostname>.md` の時刻・件数・LLM可否・カナリアを読む。
+
+## RT-27 事故リストの全番号が再発防止に接続されている
+- テスト：`node --test tools/incident-coverage.test.mjs`。対応表の連番と fixture・テスト・RT の実在、全状態、CLI と受信箱の経路を外部通信なしで検証する。
+- 運用確認：`gb-reports/incident-coverage/status-<hostname>.md` の時刻・件数・番号ごとの状態と根拠を読む。
+
+## RT-29 未実行の作業を進行形・完了形で書いた報告を機械が差し戻す
+- 発端：事故25。20:47の報告・返信案で、まだ1件も実行していない復旧を「進めています」と書いた。
+- 仕組み：`tools/lib/action-claim.mjs`、`tools/lib/action-evidence.mjs`、`tools/lib/action-claim-check.mjs` と送信入口の `UNBACKED_CLAIM_GATE`。
+- テスト方法：`node --test tools/action-claim.test.mjs tools/ai-ask-interceptor.test.mjs tools/human-ask-ticket.test.mjs`。I25系fixtureで、未実行・実物欠落・照合例外を止め、実在するorder/Beeper送信と未来形・他者発言・否定文を止めないことを確認する。
 ## RT-28 拾われていない指示に、機械がその場で再発行・振り替え・引き取り要請を起こしているか（報告だけで閉じていないか）
 - 仕組み：`tools/order-pickup-watch.mjs`（予約タスク `OrgiastOrderPickupWatch`・15分ごと）、Drive gb-reports の `order-pickup-status.md`・`order-pickup-state.json`・`push-outbox/order-pickup-*.md`、RULES-MASTER 節「指示が拾われたかは指示IDごとに機械が確かめ…」。
 - 手順：(1) `node --test tools/order-pickup-watch.test.mjs` が全件 pass か。(2) 予約タスクが有効で、`order-pickup-status.md` の最終更新が30分以内か。(3) `order-pickup-status.md` で「未着手」の行に、実行物の識別子（`-r1`・`-to<PC>-r1`・`takeover:`）が全部付いているか。(4) 直近1週間のふわの追いかけ報告を `--lint-report` にかけ、report-only と missing が0件か。
