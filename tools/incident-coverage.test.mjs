@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseIncidentList, checkCoverage } from './lib/incident-coverage.mjs';
 import { main } from './incident-coverage.mjs';
@@ -76,9 +76,11 @@ test('CLI --list は別cwdからstatusを書ける', t => {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const input = path.join(dir, 'list.md');
   const status = path.join(dir, 'status.md');
-  fs.writeFileSync(input, Array.from({ length: 28 }, (_, i) => `${i + 1}. 2026-12-12、架空：本文`).join('\n'));
-  execFileSync(process.execPath, [CLI, '--list', input, '--status-out', status], { cwd: os.tmpdir(), stdio: 'pipe' });
-  assert.match(fs.readFileSync(status, 'utf8'), /\| 28 \|/);
+  const last = Math.max(...Object.keys(realCoverage.entries).map(Number));
+  fs.writeFileSync(input, Array.from({ length: last - 1 }, (_, i) => `${i + 1}. 2026-12-12、架空：本文`).join('\n'));
+  const child = spawnSync(process.execPath, [CLI, '--list', input, '--status-out', status], { cwd: os.tmpdir(), stdio: 'pipe' });
+  assert.equal(child.status, 1, child.error?.message || child.stderr.toString());
+  assert.match(fs.readFileSync(status, 'utf8'), new RegExp(`^\\| ${last} \\| .* \\| orphan \\|`, 'm'));
 });
 
 test('--status-out 無しでは既定パスへ書き、cwdにフラグ名のファイルを作らない', async t => {
