@@ -3,6 +3,7 @@ import path from 'node:path';
 import { normalizeHost, registrableDomain, findAccount, secretKey } from './ai-account-ledger.mjs';
 
 export const loadPlanConfig = () => JSON.parse(fs.readFileSync(new URL('../../config/credential-plan.json', import.meta.url), 'utf8'));
+export class CredentialPlanError extends Error {}
 const lower = value => String(value || '').toLowerCase();
 const maskNames = (value, names) => names.filter(Boolean).reduce((text, name) => text.split(name).join(maskUsername(name)), String(value || ''));
 export const maskUsername = value => {
@@ -17,29 +18,38 @@ export function siteKey(urlOrHost, config) {
 }
 
 function publicUrl(value) {
-  const url = new URL(value);
+  let url;
+  try { url = new URL(value); } catch { throw new CredentialPlanError('URL が不正です'); }
   if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password
-    || [...url.searchParams.keys()].some(secretKey) || secretKey(url.hash)) throw new Error('URL が不正です');
+    || [...url.searchParams.keys()].some(secretKey) || secretKey(url.hash)) throw new CredentialPlanError('URL が不正です');
   return url;
 }
 
-export function normalizeInventory(items) {
-  if (!Array.isArray(items)) throw new Error('一覧の形式が不正です');
+export function normalizeInventory(items, { skipInvalid = false } = {}) {
+  if (!Array.isArray(items)) throw new CredentialPlanError('一覧の形式が不正です');
   function inspect(value, key = '') {
-    if (secretKey(key)) throw new Error('秘密の値を一覧に入れない');
+    if (secretKey(key)) throw new CredentialPlanError('秘密の値を一覧に入れない');
     if (value && typeof value === 'object') {
       for (const [k, v] of Object.entries(value)) inspect(v, k);
-    } else if (typeof value === 'string' && secretKey(value) && !(key === 'store' && value === '1password')) {
-      throw new Error('秘密の値を一覧に入れない');
     }
   }
-  return items.map(item => {
+  const skipped = { nonWeb: 0, invalid: 0 }, normalized = [];
+  for (const item of items) {
     inspect(item);
     if (!item || typeof item.store !== 'string' || !item.store.trim() || !Array.isArray(item.urls)
       || item.urls.some(url => typeof url !== 'string') || (item.username != null && typeof item.username !== 'string')
-      || (item.title != null && typeof item.title !== 'string')) throw new Error('一覧の形式が不正です');
-    return { store: item.store, title: item.title || '', urls: item.urls.map(url => publicUrl(url).href), username: item.username || '' };
-  });
+      || (item.title != null && typeof item.title !== 'string')) throw new CredentialPlanError('一覧の形式が不正です');
+    try {
+      normalized.push({ store: item.store, title: item.title || '', urls: item.urls.map(url => publicUrl(url).href), username: item.username || '' });
+    } catch (error) {
+      if (!skipInvalid || !(error instanceof CredentialPlanError) || error.message !== 'URL が不正です') throw error;
+      let nonWeb = false;
+      try { nonWeb = item.urls.some(url => !['http:', 'https:'].includes(new URL(url).protocol)); } catch {}
+      skipped[nonWeb ? 'nonWeb' : 'invalid']++;
+    }
+  }
+  Object.defineProperty(normalized, 'skipped', { value: skipped, enumerable: false });
+  return normalized;
 }
 
 function sameSiteItems(items, site, account) {
@@ -64,12 +74,12 @@ function cardPrediction(flow, sameSite, actor) {
 export function buildPlan(input, config) {
   const { flow, url, actor: actorName } = input;
   const actor = Object.hasOwn(config.actors || {}, actorName) && config.actors[actorName];
-  if (!['signup', 'signin', 'reset'].includes(flow) || !actor || typeof input.account !== 'string' || !input.account.trim()) throw new Error('段取り表の入力が不正です');
+  if (!['signup', 'signin', 'reset'].includes(flow) || !actor || typeof input.account !== 'string' || !input.account.trim()) throw new CredentialPlanError('段取り表の入力が不正です');
   publicUrl(url);
-  if (typeof input.now !== 'string' || !Number.isFinite(Date.parse(input.now))) throw new Error('作成日時が不正です');
+  if (typeof input.now !== 'string' || !Number.isFinite(Date.parse(input.now))) throw new CredentialPlanError('作成日時が不正です');
   const account = input.account.trim(), service = input.service || siteKey(url, config).domain;
   const selfStore = input.selfStore ?? actor.selfStore;
-  if (!['yes', 'no', 'unknown'].includes(selfStore)) throw new Error('保管庫の能力が不正です');
+  if (!['yes', 'no', 'unknown'].includes(selfStore)) throw new CredentialPlanError('保管庫の能力が不正です');
   const site = siteKey(url, config), sameSite = sameSiteItems(normalizeInventory(input.inventory || []), site, account);
   // findAccount は一致しないと同一ドメイン全件を返すため、別人の台帳を採用しない。
   const found = site.group.flatMap(domain => findAccount(input.ledger || [], { domain, username: account }))
@@ -104,7 +114,7 @@ export function buildPlan(input, config) {
   const session = humanNeeded ? { ttlMin: measured ? siteConfig.signupSessionTtlMin : config.defaultSessionTtlMin,
     ttlSource: measured ? 'measured' : 'default', clockStartsAt: siteConfig.clockStartsAt || 'メールの認証コードの入力', keepWarmMarginMin: config.keepWarmMarginMin } : null;
   if (session && (!Number.isFinite(session.ttlMin) || !Number.isFinite(session.keepWarmMarginMin)
-    || session.keepWarmMarginMin < 0 || session.ttlMin <= session.keepWarmMarginMin)) throw new Error('有効時間が不正です');
+    || session.keepWarmMarginMin < 0 || session.ttlMin <= session.keepWarmMarginMin)) throw new CredentialPlanError('有効時間が不正です');
   const finalButtons = siteConfig.finalButtons || (flow === 'signin' ? ['サインイン'] : flow === 'reset' ? ['確認に進む', '再設定する'] : ['確認に進む', '登録する']);
   const screen = { signup: '登録画面', signin: 'サインイン画面', reset: '再設定画面' }[flow];
   const fields = flow === 'signin' ? ['パスワード'] : ['パスワード', 'パスワード再入力'];
@@ -112,7 +122,7 @@ export function buildPlan(input, config) {
     ? `下のカードで${site.domain}のパスワードを作成してください。入力した値は保管庫に新しい項目として保存されます。お願いはこの1回だけです。`
     : `${service}の${screen}で、${flow === 'signin' ? '「パスワード」を入れ' : '「パスワード」と「パスワード再入力」に同じパスワードを入れ'}、そのまま「${finalButtons.join(' → ')}」まで押してください。氏名・住所・認証コードなど他の準備は全部済んでいます。お願いはこの1回だけです。`;
   const human = { touches: humanNeeded ? 1 : 0, surface, fields: humanNeeded ? fields : [], finalButtons, message };
-  if (![0, 1].includes(human.touches)) throw new Error('人の操作は1回までです');
+  if (![0, 1].includes(human.touches)) throw new CredentialPlanError('人の操作は1回までです');
   const secret = { strategy, source: sourceOrder[0] || null, store, sourceOrder };
   const steps = [], add = (who, what) => steps.push({ n: steps.length + 1, who, what });
   if (strategy === 'ai-typed-mail-reset' && selfStore === 'unknown') add('ai', '保管庫へ書けるかを確かめる（書ければ ai-generate-store に切り替える）');
@@ -145,8 +155,10 @@ export function buildPlan(input, config) {
     `4. 段取り表の手順を実行する。\n${steps.map(step => `${step.n}. ${step.who === 'ai' ? 'AI' : '人'}：${step.what}`).join('\n')}`,
     `5. 完了の条件は段取り表の手順 ${completionStart}〜${steps.length}（${humanNeeded ? '⑤〜⑧：' : ''}画面での完了確認・保存・別環境サインイン・台帳 add → prove）。`,
   ].join('\n');
+  const skippedText = [input.inventorySkipped?.nonWeb ? `Web 以外 ${input.inventorySkipped.nonWeb}件` : '',
+    input.inventorySkipped?.invalid ? `不正 URL ${input.inventorySkipped.invalid}件` : ''].filter(Boolean).join('・');
   const checks = [
-    { q: '既存ログイン', a: `${sameSite.length}件：${sameSite.map(item => `${item.store}・${item.title}・${item.usernameMasked}（${item.matchesAccount ? '一致' : '不一致'}）`).join('／') || 'なし'}` },
+    { q: '既存ログイン', a: `${sameSite.length}件：${sameSite.map(item => `${item.store}・${item.title}・${item.usernameMasked}（${item.matchesAccount ? '一致' : '不一致'}）`).join('／') || 'なし'}${skippedText ? `（${skippedText}は対象外）` : ''}` },
     { q: 'カードが開くもの', a: card ? `${card.wouldOpen}（${card.usable ? '使える' : '使えない'}：${card.reason}）` : '入力カードなし' },
     { q: '出どころ', a: sourceText || '候補なし。AI が復旧する' },
     { q: '置き場所', a: store || '保存できない：パスワードの置き場所が無い' },
@@ -185,11 +197,11 @@ export function credentialCardUrl(text) {
 }
 export function predictCard({ cardUrl, inventory = [], plan, config, actor = 'fuwa' }) {
   const parsed = new URL(cardUrl);
-  if (parsed.hostname !== 'agent.meta.ai' || parsed.pathname !== '/connect/browser-credentials') throw new Error('カード URL が不正です');
+  if (parsed.hostname !== 'agent.meta.ai' || parsed.pathname !== '/connect/browser-credentials') throw new CredentialPlanError('カード URL が不正です');
   const params = new URLSearchParams(parsed.hash.slice(1)), pageUrl = params.get('page_url');
   publicUrl(pageUrl);
   const site = siteKey(pageUrl, config);
-  if (!Object.hasOwn(config.actors, actor)) throw new Error('actor が不正です');
+  if (!Object.hasOwn(config.actors, actor)) throw new CredentialPlanError('actor が不正です');
   const matching = plan && findPlan([plan], { domain: site.domain });
   const flow = /作成|create|signup|register/i.test(`${params.get('password_label') || ''} ${pageUrl}`) ? 'signup' : 'signin';
   return { domain: site.domain, planFound: Boolean(matching), card: matching ? matching.card

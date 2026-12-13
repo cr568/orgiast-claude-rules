@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isEntry } from './is-entry.mjs';
 import { secretKey, resolveLedgerDir, readLedger } from './lib/ai-account-ledger.mjs';
-import { loadPlanConfig, normalizeInventory, maskUsername, buildPlan, renderPlan, savePlan, loadPlans, findPlan, predictCard } from './lib/credential-plan.mjs';
+import { CredentialPlanError, loadPlanConfig, normalizeInventory, maskUsername, buildPlan, renderPlan, savePlan, loadPlans, findPlan, predictCard } from './lib/credential-plan.mjs';
 
 export const INVENTORY_SQL = 'SELECT origin_url, username_value FROM logins';
 export async function readChromeInventory(file, { importSqlite = () => import('node:sqlite') } = {}) {
@@ -22,8 +22,11 @@ export async function readChromeInventory(file, { importSqlite = () => import('n
       try { fs.copyFileSync(file + suffix, copy + suffix); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     db = new DatabaseSync(copy, { readOnly: true });
-    return normalizeInventory(db.prepare(INVENTORY_SQL).all().filter(row => row.origin_url).map(row => ({ store: 'chrome',
-      title: new URL(row.origin_url).hostname, urls: [row.origin_url], username: row.username_value || '' })));
+    return normalizeInventory(db.prepare(INVENTORY_SQL).all().filter(row => row.origin_url).map(row => {
+      let title = '';
+      try { title = new URL(row.origin_url).hostname; } catch {}
+      return { store: 'chrome', title, urls: [row.origin_url], username: row.username_value || '' };
+    }), { skipInvalid: true });
   } finally {
     try { db?.close(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
@@ -49,11 +52,17 @@ export async function main(args = process.argv.slice(2), { output = console.log,
     }
   }
   try {
-    let inventory = options.inventory ? normalizeInventory(JSON.parse(fs.readFileSync(options.inventory, 'utf8'))) : [];
-    if (options['chrome-login-data']) inventory.push(...await readChromeInventory(options['chrome-login-data'], { importSqlite }));
+    const inventoryInput = options.inventory ? JSON.parse(fs.readFileSync(options.inventory, 'utf8')) : [];
+    let inventory = normalizeInventory(Array.isArray(inventoryInput) ? inventoryInput : inventoryInput?.items);
+    let chromeSkipped = { nonWeb: 0, invalid: 0 };
+    if (options['chrome-login-data']) {
+      const chrome = await readChromeInventory(options['chrome-login-data'], { importSqlite });
+      chromeSkipped = chrome.skipped;
+      inventory.push(...chrome);
+    }
     if (command === 'inventory') {
       if (!options['chrome-login-data']) { output('Chrome Login Data のパスが必要です'); return 64; }
-      output(JSON.stringify(inventory.map(({ username, ...item }) => ({ ...item, username: maskUsername(username) })), null, 2)); return 0;
+      output(JSON.stringify({ items: inventory.map(({ username, ...item }) => ({ ...item, username: maskUsername(username) })), skipped: chromeSkipped }, null, 2)); return 0;
     }
     if (command === 'card') {
       const dirs = options['plan-dir'] ? [options['plan-dir']] : config.planDirs || [];
@@ -72,7 +81,7 @@ export async function main(args = process.argv.slice(2), { output = console.log,
       ledger = ledger.filter(entry => !entry.validation.problems.some(problem => /読めません/.test(problem)));
     } catch { ledgerUnreadable = true; }
     const plan = buildPlan({ flow: options.flow, url: options.url, account: options.account, actor: options.actor, service: options.service,
-      inventory, ledger, selfStore: options['self-store'], now }, config);
+      inventory, inventorySkipped: chromeSkipped, ledger, selfStore: options['self-store'], now }, config);
     if (ledgerUnreadable) {
       plan.checks[2].a += '。台帳を読めなかったため、読み取れた台帳だけで計画（読めたものが無ければ空）';
       plan.unknowns.push('台帳未確認：読めなかった台帳を確認してから実行する');
@@ -87,6 +96,7 @@ export async function main(args = process.argv.slice(2), { output = console.log,
     return 0;
   } catch (error) {
     if (error?.code === 'SQLITE_UNAVAILABLE') { output('この Node では読めない'); return 3; }
+    if (error instanceof CredentialPlanError) { output(`credential-plan: ${error.message}`); return 64; }
     output('credential-plan: 入力または読み書きに失敗しました（秘密保護のため例外原文は出力しません）'); return 64;
   }
 }

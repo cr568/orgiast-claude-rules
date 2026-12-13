@@ -109,13 +109,19 @@ test('未保存のAI台帳、カードが無いsignin、実測TTL、入力検証
     { url: 'https://a:private@example.com' }, { account: '' }, { selfStore: 'maybe' }, { now: 'never' }]) assert.throws(() => build(change));
 });
 
-test('inventory の秘密キー・値を再帰的に拒否し、1password メタデータは許す', () => {
+test('inventory の秘密キーを再帰的に拒否し、公開メタデータの値は許す', () => {
   assert.equal(normalizeInventory(inventory)[0].store, '1password');
   for (const key of ['password', 'secret', 'token', 'pin', 'パスワード']) {
     assert.throws(() => normalizeInventory([{ ...inventory[0], [key]: 'fixture' }]), /秘密の値を一覧に入れない/);
     assert.throws(() => normalizeInventory([{ ...inventory[0], extra: { [key]: 'fixture' } }]), /秘密の値を一覧に入れない/);
   }
-  assert.throws(() => normalizeInventory([{ ...inventory[0], title: 'password=fixture' }]), /秘密の値/);
+  assert.equal(normalizeInventory([{ ...inventory[0], title: 'password=fixture' }])[0].title, 'password=fixture');
+  assert.throws(() => normalizeInventory([{ store: 'chrome', urls: ['https://a.example/'], password: 'x' }]), /秘密の値/);
+  assert.throws(() => normalizeInventory([{ store: 'chrome', urls: ['https://a.example/'], password: 'x' }], { skipInvalid: true }), /秘密の値/);
+  assert.throws(() => normalizeInventory([{ store: 'chrome', urls: ['android://abc@com.example.app/'] }]), /URL が不正/);
+  const skipped = normalizeInventory([{ store: 'chrome', urls: ['android://abc@com.example.app/'] },
+    { store: 'chrome', urls: ['https://a.example/?token=x'] }], { skipInvalid: true });
+  assert.deepEqual(skipped.skipped, { nonWeb: 1, invalid: 1 });
   assert.throws(() => normalizeInventory([{ ...inventory[0], urls: ['https://a:fixture@example.com'] }]));
   const titled = build({ inventory: [{ ...inventory[0], title: inventory[0].username }] });
   assert.ok(!JSON.stringify(titled).includes(inventory[0].username));
@@ -142,7 +148,7 @@ test('predictCard は事故30と保存された段取り表を使い、別サイ
   assert.throws(() => predictCard({ cardUrl: 'https://other.test/#page_url=invalid', config }));
 });
 
-test('Chrome Login Data は一時コピーからメタデータだけ読む、未対応Nodeはexit 3', async t => {
+test('Chrome Login Data は非Webを除外し値にpassword等を含む公開メタデータを許す', async t => {
   const dir = temp(t), file = path.join(dir, 'Login Data');
   const output = [];
   assert.equal(await main(['inventory', '--chrome-login-data', file], { output: s => output.push(s), importSqlite: async () => { throw new Error('fixture'); } }), 3);
@@ -150,20 +156,32 @@ test('Chrome Login Data は一時コピーからメタデータだけ読む、�
   let DatabaseSync;
   try { ({ DatabaseSync } = await import('node:sqlite')); } catch { t.skip('node:sqlite が無い'); return; }
   const db = new DatabaseSync(file);
-  // 秘密の値は作らない。列は存在するがNULLのまま。
   db.exec('CREATE TABLE logins (origin_url TEXT, username_value TEXT, password_value BLOB)');
-  db.prepare('INSERT INTO logins (origin_url, username_value) VALUES (?, ?)').run(inventory[0].urls[0], inventory[0].username);
+  const dummy = 'DUMMY_PASSWORD_VALUE_MUST_NOT_LEAK';
+  const rows = [['android://abc@com.example.app/', ''], ['https://appleid.apple.com/account/manage/password', ''],
+    ['https://login.eonet.jp/a/b/initPassword', ''], ['https://www.kanbansousyoku.com/x/reset_password.html', ''],
+    ['https://www.pinterest.com/login/', 'pinky@example.com'], ['https://shopping.example.com/', '']];
+  const insert = db.prepare('INSERT INTO logins (origin_url, username_value, password_value) VALUES (?, ?, ?)');
+  for (const row of rows) insert.run(...row, dummy);
   const before = fs.readFileSync(file);
   const items = await readChromeInventory(file); db.close();
-  assert.equal(items[0].store, 'chrome'); assert.equal(items[0].username, inventory[0].username);
+  assert.equal(items.length, 5); assert.deepEqual(items.skipped, { nonWeb: 1, invalid: 0 });
+  assert.ok(items.every(item => item.store === 'chrome'));
+  assert.ok(!JSON.stringify(items).includes(dummy));
   assert.deepEqual(fs.readFileSync(file), before);
   assert.doesNotMatch(INVENTORY_SQL, /password_value/i);
   assert.equal(await main(['inventory', '--chrome-login-data', file], { output: s => output.push(s) }), 0);
-  assert.ok(!output.at(-1).includes(inventory[0].username)); assert.match(output.at(-1), /ki\*\*\*@yahoo.co.jp/);
+  const inventoryOutput = JSON.parse(output.at(-1));
+  assert.equal(inventoryOutput.items.length, 5); assert.deepEqual(inventoryOutput.skipped, { nonWeb: 1, invalid: 0 });
+  assert.ok(!output.at(-1).includes(dummy)); assert.match(output.at(-1), /pi\*\*\*@example.com/);
   const listing = path.join(dir, 'inventory.json'); fs.writeFileSync(listing, JSON.stringify(inventory));
   assert.equal(await main(['plan', '--flow', 'signup', '--url', url, '--account', base.account, '--actor', 'fuwa', '--inventory', listing,
     '--chrome-login-data', file, '--ledger-dir', dir, '--json'], { output: s => output.push(s) }), 0);
-  assert.deepEqual(JSON.parse(output.at(-1)).sameSite.map(item => item.store), ['1password', 'chrome']);
+  assert.deepEqual(JSON.parse(output.at(-1)).sameSite.map(item => item.store), ['1password']);
+  assert.match(JSON.parse(output.at(-1)).checks[0].a, /Web 以外 1件は対象外/);
+  fs.writeFileSync(listing, JSON.stringify({ items: inventory }));
+  assert.equal(await main(['plan', '--flow', 'signup', '--url', url, '--account', base.account, '--actor', 'fuwa', '--inventory', listing,
+    '--ledger-dir', dir, '--json'], { output: s => output.push(s) }), 0);
   let copied;
   class CopyProbe {
     constructor(copy, options) { copied = copy; assert.notEqual(copy, file); assert.equal(options.readOnly, true); }
@@ -194,4 +212,6 @@ test('CLI plan --json / --write / card、秘密引数はexit 64、例外原文�
   }
   fs.writeFileSync(listing, '{ invalid fixture-value');
   const bad = cli(args); assert.equal(bad.status, 64); assert.ok(!(bad.stdout + bad.stderr).includes('fixture-value'));
+  fs.writeFileSync(listing, JSON.stringify([{ ...inventory[0], urls: ['not-a-url'] }]));
+  const invalidUrl = cli(args); assert.equal(invalidUrl.status, 64); assert.match(invalidUrl.stdout, /URL が不正です/);
 });
