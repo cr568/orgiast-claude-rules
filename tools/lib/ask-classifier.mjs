@@ -9,6 +9,7 @@ import { detectPark } from './tool-stall-watch.mjs';
 import { redactSecrets } from './need-resolver.mjs';
 import { activeRequestText, delegatedAction } from './ai-executable-actions.mjs';
 import { detectPromises } from './empty-promise.mjs';
+import { credentialCardUrl } from './credential-plan.mjs';
 
 export const BLOCK_KINDS = ['ASK_KIM', 'ASK_OTHER', 'PROPOSE_ASK_OTHER', 'GIVEUP', 'DEFLECT_FACT', 'GUESS', 'DEFER', 'PARK', 'DELEGATE', 'EMPTY_PROMISE'];
 export const NEEDS = ['otp', 'credential', 'screenshot', 'photo', 'document', 'fact', 'profile', 'info', 'action', 'tool', 'promise'];
@@ -16,7 +17,7 @@ const KIND_NAMES = [...BLOCK_KINDS, 'ALLOWED', 'QUOTE', 'NONE'];
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 export function credentialService(text) {
-  const encoded = String(text).match(/agent\.meta\.ai\/connect\/browser-credentials#page_url=([^&\s"'<>]+)/i)?.[1];
+  const encoded = credentialCardUrl(text).match(/#page_url=([^&\s"'<>]+)/i)?.[1];
   try { return encoded ? new URL(decodeURIComponent(encoded)).hostname : ''; } catch { return ''; }
 }
 
