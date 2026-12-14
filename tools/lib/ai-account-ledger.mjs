@@ -121,11 +121,31 @@ export function loadAiMailboxes(config = loadAccountConfig()) {
   return Array.isArray(config.aiMailboxes) ? config.aiMailboxes : [];
 }
 
+function loadCredentialActors(config) {
+  if (config.actors && typeof config.actors === 'object') return config.actors;
+  try {
+    return JSON.parse(fs.readFileSync(new URL('../../config/credential-plan.json', import.meta.url), 'utf8')).actors || {};
+  } catch { return {}; }
+}
+
+function normalizeActor(value) {
+  const actor = String(value || '').normalize('NFKC').trim().toLowerCase();
+  if (/^(?:ふわ|fuwa)(?:\s|[（(]|$)/u.test(actor)) return 'fuwa';
+  if (/^claude[\s_-]*code(?:\s|[（(]|$)/u.test(actor)) return 'claude-code';
+  return actor;
+}
+
+export function resolveAccountStore(card, config = loadAccountConfig()) {
+  if (String(card.store || '').trim()) return card.store.trim();
+  const store = loadCredentialActors(config)[normalizeActor(card.createdBy)]?.store;
+  return String(store || '').trim() || '保管庫（置き場所が未決定：決めてから実行）';
+}
+
 export function suggestNextAction(card, config = loadAccountConfig()) {
   const validation = validateCard(card, config);
   if (validation.complete) return { message: '完了（追加の作業なし）', exitCode: 0 };
   const signupEmail = card.signupEmail || '';
-  const store = card.store || '（未設定）';
+  const store = resolveAccountStore(card, config);
   if (signupEmail && loadAiMailboxes(config).some(m => String(m).toLowerCase() === signupEmail.toLowerCase())) {
     return { message: `${signupEmail} で再設定を自分で発行 → AI が作ったパスワードで設定 → ${store} へ保存 → 新しいブラウザで保存ログインだけでサインイン → prove。金さんに聞かない`, exitCode: 2 };
   }

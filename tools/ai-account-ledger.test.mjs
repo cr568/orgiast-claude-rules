@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseCard, validateCard, readLedger, matchDomain, findAccount, registrableDomain, renderCard, writeCard, resolveLedgerDir, suggestNextAction } from './lib/ai-account-ledger.mjs';
+import { parseCard, validateCard, readLedger, matchDomain, findAccount, registrableDomain, renderCard, writeCard, resolveLedgerDir, suggestNextAction, resolveAccountStore } from './lib/ai-account-ledger.mjs';
 import { main } from './ai-account-ledger.mjs';
 
 const config = { stores: ['secure-vault', '1password'], ledgerDirs: [] };
@@ -111,6 +111,31 @@ test('next は完全・AI可読メール・AI不可メール・カードなし�
   const dir = temp(t), output = [];
   assert.equal(main(['next', '--dir', dir, '--domain', 'missing.test'], { output: text => output.push(text), env: {} }), 3);
   assert.equal(output.at(-1), '台帳カードなし');
+});
+
+test('store 空は createdBy の表記ゆれから既定保存先を選び、不明なら未決定を明示する', () => {
+  const cfg = { ...config, actors: { fuwa: { store: 'secure-vault' }, 'claude-code': { store: '1password' } } };
+  assert.equal(resolveAccountStore({ store: '', createdBy: 'ふわ' }, cfg), 'secure-vault');
+  assert.equal(resolveAccountStore({ store: '', createdBy: 'fuwa' }, cfg), 'secure-vault');
+  assert.equal(resolveAccountStore({ store: '', createdBy: 'Claude Code（014）' }, cfg), '1password');
+  assert.equal(resolveAccountStore({ store: '', createdBy: 'claude-code' }, cfg), '1password');
+  const unknown = suggestNextAction({ ...complete, store: '', storeProof: '', createdBy: '不明' }, cfg).message;
+  assert.match(unknown, /保管庫（置き場所が未決定：決めてから実行）/);
+  assert.doesNotMatch(unknown, /（未設定）/);
+});
+
+test('CLI表示は日時・経過分・数字入りパスを保ち、模擬パスワードは伏せる', t => {
+  const dir = temp(t), output = [], state = path.join(dir, 'state.json'), inbox = path.join(dir, 'inbox.txt');
+  writeCard(dir, { service: 'Fixture password: mock-secret-1234', domain: 'fixture.test', username: 'person', createdBy: 'Claude Code（014）', createdAt: '2026-12-14T00:00:00Z', store: '', passwordOrigin: 'unknown' });
+  assert.equal(main(['list', '--dir', dir], { output: text => output.push(text), env: {} }), 2);
+  assert.match(output.at(-1), new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(output.at(-1), /mock-secret-1234/);
+  assert.equal(main(['sweep', '--dir', dir, '--state', state, '--inbox', inbox], { output: text => output.push(text), env: {}, now: '2026-12-14T00:31:00Z' }), 2);
+  const shown = output.join('\n');
+  assert.match(shown, /2026-12-14T00:00:00Z/);
+  assert.match(shown, /31分/);
+  assert.doesNotMatch(shown, /20\*\*-12-14|31\*\*分|mock-secret-1234/);
+  assert.match(shown, /1password への保存/);
 });
 
 test('sweep は15分前を除外し、超過・24時間抑止・解消・除外ファイル・秘密非出力を満たす', t => {

@@ -16,7 +16,7 @@ export function main(args = process.argv.slice(2), { output = console.log, env =
     options[args[i].slice(2)] = args[i + 1];
   }
   const config = loadAccountConfig(), dir = resolveLedgerDir({ dir: options.dir, env, home, config });
-  const say = text => output(redactSecrets(text));
+  const say = text => output(redactLedgerOutput(text));
   const query = { domain: options.domain, username: options.username };
   if (!['add', 'prove', 'check', 'list', 'next', 'sweep'].includes(args[0])) { say('使い方: add | prove | check | list | next | sweep'); return 64; }
   if (args[0] !== 'list' && args[0] !== 'sweep' && !options.domain) { say('ドメインが必要です'); return 64; }
@@ -103,6 +103,22 @@ export function main(args = process.argv.slice(2), { output = console.log, env =
   if (!entries.length && args[0] === 'check') { say('台帳カードなし'); return 3; }
   for (const entry of entries) say(`${entry.file}: ${entry.validation.complete ? '完全' : `不完全（不足: ${[...entry.validation.missing, ...entry.validation.problems].join('、')}）`}`);
   return entries.every(e => e.validation.complete) ? 0 : 2;
+}
+
+function redactLedgerOutput(value) {
+  const publicValues = [];
+  const protect = match => {
+    const marker = `__LEDGER_PUBLIC_${String.fromCharCode(65 + publicValues.length)}__`;
+    publicValues.push([marker, match]);
+    return marker;
+  };
+  const protectedText = String(value)
+    .replace(/\b\d{4}-\d{2}-\d{2}(?:T[\d:.]+(?:Z|[+-]\d{2}:\d{2}))?\b/g, protect)
+    .replace(/(?<!\d)\d+分\b/g, protect)
+    .replace(/(?:[A-Za-z]:\\|\/)[^\s|、。]+/g, protect);
+  let redacted = redactSecrets(protectedText);
+  for (const [marker, original] of publicValues) redacted = redacted.split(marker).join(original);
+  return redacted;
 }
 
 function maskUsernameLocal(value) {
