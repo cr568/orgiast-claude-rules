@@ -2714,6 +2714,12 @@
       "reason": "ふわへの機械差し戻しと自動解決の実行時依存。scope承認がある担当席だけ登録・送信する（登録は別作業）"
     },
     {
+      "path": "tools/register-account-ledger-sweep.ps1",
+      "scope": "fleet",
+      "step": "classifier-settings",
+      "reason": "AI作成アカウント台帳の保存漏れ sweep（記録と kim-inbox のみ・送信なし）。Drive 台帳を読める担当席だけ登録する（登録は別作業）"
+    },
+    {
       "path": "tools/lib/ask-classifier.mjs",
       "scope": "fleet",
       "step": "classifier-settings",
