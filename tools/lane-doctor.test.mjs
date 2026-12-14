@@ -318,6 +318,34 @@ test('WSL 列挙失敗(null)＋ネイティブ書き込み失敗 → dead:physic
   assert.equal(r.lanes.codex.alive,false);
   assert.equal(r.lanes.codex.reason,'dead:physical_operation');
 });
+test('WSL 列挙成功でも空の Codex probe と verbose 列挙タイムアウトは physical_operation', async t => {
+  const h = fixture(t), calls = [];
+  const r = await laneDoctorProbe({ home:h, now, platform:'win32', providers:['codex'], listWsl:()=>'Ubuntu',
+    probe:async()=>({code:1,text:''}), runWsl:async(...args)=>{ calls.push(args); return {status:null,error:{code:'ETIMEDOUT'}}; },
+    notify:async()=>({delivered:'dm'}) });
+  assert.equal(r.lanes.codex.reason, 'dead:physical_operation');
+  assert.match(r.lanes.codex.tried, /wsl\.exe --list --verbose/);
+  assert.match(r.lanes.codex.userFix, /LxssManager/);
+  assert.deepEqual(calls, [['wsl.exe', ['--list', '--verbose'], {timeout:10_000,encoding:'utf8',windowsHide:true}]]);
+});
+test('空の Codex probe でも verbose 列挙成功なら probe_failed のまま', async t => {
+  const h = fixture(t); let calls = 0;
+  const r = await laneDoctorProbe({ home:h, now, platform:'win32', providers:['codex'], listWsl:()=>'Ubuntu',
+    probe:async()=>({code:1,text:''}), runWsl:async()=>{ calls++; return {status:0,stdout:'Ubuntu'}; },
+    notify:async()=>({delivered:'dm'}) });
+  assert.equal(calls, 1);
+  assert.equal(r.lanes.codex.reason, 'probe_failed');
+  assert.equal(r.lanes.codex.tried, undefined);
+});
+test('空の Codex probe と verbose 列挙の非0終了は physical_operation', async t => {
+  const h = fixture(t);
+  const r = await laneDoctorProbe({ home:h, now, platform:'win32', providers:['codex'], listWsl:()=>'Ubuntu',
+    probe:async()=>({code:1,text:''}), runWsl:async()=>({status:1,stderr:'WSL service unavailable'}),
+    notify:async()=>({delivered:'dm'}) });
+  assert.equal(r.lanes.codex.reason, 'dead:physical_operation');
+  assert.ok(r.lanes.codex.tried);
+  assert.ok(r.lanes.codex.userFix);
+});
 test('glm cooldown and explicitly tagged legacy history cannot block healthy Codex', t => {
   const h = fixture(t), until = now + 3600000;
   write(h, 'provider-cooldown.json', { glm: { until, reason: 'usage_limit' } });
@@ -681,4 +709,26 @@ test('probe classifies missing candidate keys without requiring repair', async t
   assert.equal(health.lanes.mistral.probeReason, 'missing_key');
   assert.equal(health.lanes.mistral.error, error);
   assert.ok(!pendingRepairs(health, home, now).some(row => row.lane === 'mistral'));
+});
+
+test('grok is excluded from default probes and included only when explicitly requested', async t => {
+  const home = fixture(t);
+  fs.writeFileSync(path.join(home, '.claude', 'xai.env'), 'XAI_API_KEY=fixture');
+  const seen = [];
+  const options = { home, now, platform: 'linux', probe: async provider => { seen.push(provider); return { code: 0, text: 'PONG' }; }, notify: async () => ({ delivered: 'test' }) };
+  await laneDoctorProbe(options);
+  assert.ok(!seen.includes('grok')); assert.ok(seen.includes('groq'));
+  seen.length = 0;
+  await laneDoctorProbe({ ...options, providers: ['grok'] });
+  assert.deepEqual(seen, ['grok']);
+});
+
+test('runProbe labels ordinary and Codex health checks; explicit grok probes use X category', async () => {
+  for (const provider of ['groq', 'codex', 'grok']) {
+    let captured;
+    await runProbe(provider, { home: '/tmp', timeoutMs: 1000, execFileImpl(command, args, options, done) { captured = { args, options }; done(null, 'PONG', ''); } });
+    const expected = provider === 'grok' ? 'x_research' : 'health_probe';
+    if (provider !== 'codex') assert.equal(captured.args[captured.args.indexOf('--category') + 1], expected);
+    assert.equal(captured.options.env.ORGIAST_LLM_CATEGORY, expected);
+  }
 });

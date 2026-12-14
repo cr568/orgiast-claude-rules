@@ -2,6 +2,18 @@
   "version": 1,
   "entries": [
     {
+      "path": "tools/llm-category.mjs",
+      "scope": "fleet",
+      "step": "classifier-settings",
+      "reason": "fleet の LLM 呼び出しでカテゴリ制御と利用記録に使う共通依存"
+    },
+    {
+      "path": "tools/cheap-ai-routing.json",
+      "scope": "fleet",
+      "step": "classifier-settings",
+      "reason": "llm-category.mjs が読み込むカテゴリ別の課金制御と呼び出し元設定"
+    },
+    {
       "path": "tools/tool-stall-park-gate.mjs",
       "scope": "fleet",
       "step": "settings:stop-gate-runner",
@@ -2420,6 +2432,11 @@
       "path": "tools/register-mail-watch-dwd.ps1",
       "scope": "kim-only",
       "reason": "DWD鍵を使う制作メール監視の定期タスクは担当PC 014でのみ登録し、全PCでの重複実行を防ぐ"
+    },
+    {
+      "path": "tools/register-confidential-attachment-watch.ps1",
+      "scope": "kim-only",
+      "reason": "seisaku-team@ の下書き件名とDrive名を書き換える見張りは担当PC 014でのみ登録し、全PCでの重複実行を防ぐ"
     },
     {
       "path": "tools/register-claude-pace-report-watch.ps1",
