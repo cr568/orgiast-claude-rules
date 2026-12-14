@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseCard, validateCard, readLedger, matchDomain, findAccount, registrableDomain, renderCard, writeCard, resolveLedgerDir } from './lib/ai-account-ledger.mjs';
+import { parseCard, validateCard, readLedger, matchDomain, findAccount, registrableDomain, renderCard, writeCard, resolveLedgerDir, suggestNextAction } from './lib/ai-account-ledger.mjs';
 import { main } from './ai-account-ledger.mjs';
 
 const config = { stores: ['secure-vault', '1password'], ledgerDirs: [] };
@@ -86,9 +86,60 @@ test('CLI add→check→prove→listと存在しないカードの終了コー�
   const dir = temp(t), output = [], deps = { output: x => output.push(x), now: '2026-12-12T04:12:00Z', env: {} };
   const call = args => main([...args, '--dir', dir], deps);
   assert.equal(call(['check', '--domain', 'beds24.com']), 3);
-  assert.equal(call(['add', '--service', 'Beds24', '--domain', 'beds24.com', '--username', 'testowner01', '--created-by', 'ふわ']), 0);
+  assert.equal(call(['add', '--service', 'Beds24', '--domain', 'beds24.com', '--username', 'testowner01', '--created-by', 'ふわ', '--password-origin', 'ai-generated']), 0);
+  assert.equal(readLedger(dir, config)[0].card.passwordOrigin, 'ai-generated');
   assert.equal(call(['check', '--domain', 'beds24.com']), 2);
   assert.ok(output.at(-1).includes('保存の証拠'));
   assert.equal(call(['prove', '--domain', 'beds24.com', '--store', 'secure-vault', '--proof', '一覧に1件', '--fresh-signin-context', '新しいブラウザで保存ログイン']), 0);
   assert.equal(call(['list']), 0); assert.ok(output.at(-1).includes('完全'));
+});
+
+test('passwordOrigin は4値だけを受け付け、未設定の既存カードは unknown として互換を保つ', t => {
+  assert.equal(parseCard(renderCard(complete)).passwordOrigin, 'unknown');
+  assert.equal(validateCard(complete, config).complete, true);
+  assert.equal(validateCard({ ...complete, passwordOrigin: 'invalid' }, config).complete, false);
+  const dir = temp(t), output = [], deps = { output: text => output.push(text), env: {} };
+  assert.equal(main(['add', '--dir', dir, '--service', 'Fixture', '--domain', 'fixture.test', '--username', 'person', '--created-by', 'test', '--password-origin', 'invalid'], deps), 64);
+});
+
+test('next は完全・AI可読メール・AI不可メール・カードなしの4通りを返す', t => {
+  const cfg = { ...config, aiMailboxes: ['lahaina.ushimado@gmail.com'] };
+  assert.deepEqual(suggestNextAction(complete, cfg), { message: '完了（追加の作業なし）', exitCode: 0 });
+  assert.match(suggestNextAction({ ...complete, signupEmail: 'lahaina.ushimado@gmail.com', storeProof: '' }, cfg).message, /再設定を自分で発行.*金さんに聞かない/);
+  assert.match(suggestNextAction({ ...complete, signupEmail: 'human@example.test', storeProof: '' }, cfg).message, /次に人がサインインする1回.*依頼は1回だけ/);
+  const dir = temp(t), output = [];
+  assert.equal(main(['next', '--dir', dir, '--domain', 'missing.test'], { output: text => output.push(text), env: {} }), 3);
+  assert.equal(output.at(-1), '台帳カードなし');
+});
+
+test('sweep は15分前を除外し、超過・24時間抑止・解消・除外ファイル・秘密非出力を満たす', t => {
+  const dir = temp(t), state = path.join(dir, 'state.json'), inbox = path.join(dir, 'inbox.txt'), output = [];
+  const secret = 'DUMMY_PASSWORD_MUST_NOT_LEAK';
+  fs.writeFileSync(path.join(dir, 'README.md'), `password: ${secret}\n`);
+  fs.writeFileSync(path.join(dir, '_ignored.md'), `password: ${secret}\n`);
+  fs.writeFileSync(path.join(dir, 'desktop.ini'), `password=${secret}\n`);
+  writeCard(dir, { service: 'Fixture', domain: 'fixture.test', username: 'person@example.test', signupEmail: 'lahaina.ushimado@gmail.com', createdBy: 'test', createdAt: '2026-12-14T00:00:00Z', store: 'secure-vault', passwordOrigin: 'human-typed' });
+  const call = (now, extra = []) => main(['sweep', '--dir', dir, '--state', state, '--inbox', inbox, ...extra], { output: text => output.push(text), now, env: {} });
+  assert.equal(call('2026-12-14T00:14:59Z'), 0);
+  assert.match(fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8'), /保存漏れ 0件/);
+  assert.equal(call('2026-12-14T00:16:00Z'), 2);
+  const overdue = fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8');
+  assert.match(overdue, /保存漏れ|Fixture/); assert.match(overdue, /pe\*\*\*@example\.test/); assert.match(overdue, /再設定を自分で発行/);
+  const firstInbox = fs.readFileSync(inbox, 'utf8');
+  assert.equal(call('2026-12-14T23:00:00Z'), 2); assert.equal(fs.readFileSync(inbox, 'utf8'), firstInbox);
+  assert.equal(call('2026-12-15T00:16:01Z'), 2); assert.ok(fs.readFileSync(inbox, 'utf8').length > firstInbox.length);
+  writeCard(dir, { ...complete, service: 'Fixture', domain: 'fixture.test', username: 'person@example.test', signupEmail: 'lahaina.ushimado@gmail.com', createdAt: '2026-12-14T00:00:00Z', storedAt: '2026-12-14T00:16:00Z', freshSigninAt: '2026-12-14T00:17:00Z', passwordOrigin: 'human-typed' });
+  assert.equal(call('2026-12-15T00:17:00Z'), 0); assert.match(fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8'), /保存漏れ 0件/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(state, 'utf8')).written, {});
+  for (const text of [...output, fs.readFileSync(inbox, 'utf8'), fs.readFileSync(state, 'utf8'), fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8')]) assert.doesNotMatch(text, new RegExp(secret));
+});
+
+test('sweep は --inbox が無ければ既存 kim-inbox 書き手を初回と24時間後だけ呼ぶ', t => {
+  const dir = temp(t), state = path.join(dir, 'state.json'), notified = [];
+  writeCard(dir, { service: 'Fixture', domain: 'notify.test', username: 'person', createdBy: 'test', createdAt: '2026-12-14T00:00:00Z', store: 'secure-vault', passwordOrigin: 'human-typed' });
+  const call = now => main(['sweep', '--dir', dir, '--state', state], { output: () => {}, now, env: {}, notify: item => notified.push(item) });
+  assert.equal(call('2026-12-14T00:16:00Z'), 2); assert.equal(notified.length, 1);
+  assert.equal(call('2026-12-14T23:59:00Z'), 2); assert.equal(notified.length, 1);
+  assert.equal(call('2026-12-15T00:16:00Z'), 2); assert.equal(notified.length, 2);
+  assert.match(notified[0].line, /保存漏れ/); assert.doesNotMatch(notified[0].line, /password/i);
 });

@@ -140,7 +140,7 @@ test('B AIメール：段取り表でカード0回・人0回、mail-resetで別�
     } else if (/新しいブラウザ/.test(step.what)) {
       assert.equal((await site.call('/reset-complete', { account, twoFieldsEntered: true, sameValue: true })).resetComplete, true);
       const fresh = await site.call('/signin', { account }); assert.equal(fresh.signedIn, true); assert.equal(fresh.fresh, true);
-    } else if (/台帳に add → prove/.test(step.what)) {
+    } else if (/add → prove/.test(step.what)) {
       const deps = { output: () => {}, now: '2026-12-13T00:01:00Z', env: {} };
       const common = ['--dir', ledgerDir, '--domain', domain, '--username', account];
       assert.equal(ledgerCli(['add', ...common, '--service', domain, '--created-by', 'fuwa'], deps), 0);
@@ -173,5 +173,29 @@ for (const arrivalMs of [100, 5000]) test(`B 個人メール：到着${arrivalMs
   await finish(site, session); // 引き継いだ人が続けて押す。AIへ戻す待ち時間はない
   assert.equal(touches, 1); assert.equal(requests, 1); assert.equal(cards, 0);
   assert.equal(refreshes > 0, arrivalMs > site.ttlMs);
-  assert.match(plan.unknowns.join('\n'), /保存できない/); // 登録済みでも保存検証を完了と偽らない
+  assert.equal(plan.secret.store, 'secure-vault');
+  assert.match(plan.steps.at(-1).what, /^仕上げ：.*同じ画面で secure-vault への保存まで/);
+});
+
+test('事故33：人が登録完了して未保存でも16分後のsweepが再設定を指示し、prove後は0件になる', async t => {
+  const site = await fixture(t), account = 'lahaina.ushimado@gmail.com';
+  const ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'credential-plan-incident33-'));
+  t.after(() => fs.rmSync(ledgerDir, { recursive: true, force: true }));
+  const state = path.join(ledgerDir, 'sweep-state.json'), inbox = path.join(ledgerDir, 'inbox.txt'), output = [];
+  const deps = now => ({ output: text => output.push(text), now, env: {} });
+
+  const session = await site.refresh(account);
+  assert.equal((await type(site, session)).status, 200); await finish(site, session);
+  const common = ['--dir', ledgerDir, '--domain', domain, '--username', account];
+  assert.equal(ledgerCli(['add', ...common, '--service', '楽天型fixture', '--signup-email', account, '--created-by', 'fuwa', '--store', 'secure-vault', '--password-origin', 'human-typed'], deps('2026-12-14T00:00:00Z')), 0);
+  assert.equal(ledgerCli(['sweep', '--dir', ledgerDir, '--state', state, '--inbox', inbox, '--overdue-minutes', '15'], deps('2026-12-14T00:16:00Z')), 2);
+  const overdue = fs.readFileSync(path.join(ledgerDir, '_overdue.md'), 'utf8');
+  assert.match(overdue, /楽天型fixture/); assert.match(overdue, /再設定を自分で発行/); assert.match(overdue, /金さんに聞かない/);
+
+  assert.equal((await site.call('/reset', { account })).status, 200);
+  assert.equal((await site.call('/reset-complete', { account, twoFieldsEntered: true, sameValue: true })).resetComplete, true);
+  const fresh = await site.call('/signin', { account }); assert.equal(fresh.signedIn, true); assert.equal(fresh.fresh, true);
+  assert.equal(ledgerCli(['prove', ...common, '--store', 'secure-vault', '--proof', '模擬保管庫一覧に1件', '--fresh-signin-context', '新しい模擬セッションで保存ログインだけで成功'], deps('2026-12-14T00:17:00Z')), 0);
+  assert.equal(ledgerCli(['sweep', '--dir', ledgerDir, '--state', state, '--inbox', inbox], deps('2026-12-14T00:18:00Z')), 0);
+  assert.match(fs.readFileSync(path.join(ledgerDir, '_overdue.md'), 'utf8'), /保存漏れ 0件/);
 });

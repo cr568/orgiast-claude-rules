@@ -92,8 +92,8 @@ export function buildPlan(input, config) {
   let strategy, store = null;
   if (flow === 'signup') {
     strategy = selfStore === 'yes' ? 'ai-generate-store' : card?.usable ? 'card-new-item' : aiMail ? 'ai-typed-mail-reset' : actor.takeover ? 'takeover-human-typed' : 'human-login';
-    store = strategy === 'ai-typed-mail-reset' ? 'mail-reset' : ['ai-generate-store', 'card-new-item'].includes(strategy) ? actor.store : null;
-    sourceOrder.push({ type: strategy, store });
+    store = strategy === 'ai-typed-mail-reset' ? 'mail-reset' : ['ai-generate-store', 'card-new-item'].includes(strategy) ? actor.store : actor.store || null;
+    sourceOrder.push({ type: strategy, store: store || '（未設定）' });
     if (strategy === 'ai-typed-mail-reset' && selfStore === 'unknown') unknowns.push('AI が自分で保管庫へ書けるか未確認。書けるなら ai-generate-store を使う');
   } else {
     if (found) sourceOrder.push({ type: 'ledger', file: ledger.file, store: ledger.store });
@@ -101,14 +101,15 @@ export function buildPlan(input, config) {
       sourceOrder.push({ type: 'saved-login', ...item, instruction: '1件ずつ試し、項目ごとに結果を分けて記録' });
     }
     if (aiMail) sourceOrder.push({ type: 'service-mail', store: 'mail-reset' }, { type: 'mail-reset', store: 'mail-reset' });
-    if (!found && !aiMail) sourceOrder.push({ type: 'human', store: null });
+    if (!found && !aiMail) sourceOrder.push({ type: 'human', store: actor.store || null });
     strategy = sourceOrder[0]?.type === 'human' ? 'human-login' : 'ai-source-order';
-    store = sourceOrder[0]?.store ?? null;
-    if (!store && found) unknowns.push('台帳に保存先が無い。AI が復旧し、人へパスワードを聞かない');
+    store = sourceOrder.find(item => item.store)?.store || actor.store || null;
+    if (found && !ledger.store) unknowns.push(`台帳に保存先が無い。担当の置き場所 ${store} へ復旧し、人へパスワードを聞かない`);
   }
   const humanNeeded = ['card-new-item', 'takeover-human-typed', 'human-login'].includes(strategy);
   const surface = !humanNeeded ? 'none' : card?.usable ? 'card' : actor.takeover ? 'takeover' : 'human-login';
-  if (humanNeeded && surface !== 'card' && !store) unknowns.push('保存できない：パスワードの置き場所が無い');
+  // 置き場所が決まらない段取り表は実行しない
+  if (!store) throw Object.assign(new CredentialPlanError('置き場所が決まらない段取り表は実行しない'), { exitCode: 2 });
   const siteConfig = config.sites?.[site.domain] || {};
   const measured = typeof siteConfig.signupSessionTtlMin === 'number' && Number.isFinite(siteConfig.signupSessionTtlMin);
   const session = humanNeeded ? { ttlMin: measured ? siteConfig.signupSessionTtlMin : config.defaultSessionTtlMin,
@@ -120,10 +121,14 @@ export function buildPlan(input, config) {
   const fields = flow === 'signin' ? ['パスワード'] : ['パスワード', 'パスワード再入力'];
   const message = !humanNeeded ? null : surface === 'card'
     ? `下のカードで${site.domain}のパスワードを作成してください。入力した値は保管庫に新しい項目として保存されます。お願いはこの1回だけです。`
-    : `${service}の${screen}で、${flow === 'signin' ? '「パスワード」を入れ' : '「パスワード」と「パスワード再入力」に同じパスワードを入れ'}、そのまま「${finalButtons.join(' → ')}」まで押してください。氏名・住所・認証コードなど他の準備は全部済んでいます。お願いはこの1回だけです。`;
+    : `${service}の${screen}で、${flow === 'signin' ? '「パスワード」を入れ' : '「パスワード」と「パスワード再入力」に同じパスワードを入れ'}${aiMail ? '' : `、同じ画面で ${store} への保存まで行い`}、そのまま「${finalButtons.join(' → ')}」まで押してください。氏名・住所・認証コードなど他の準備は全部済んでいます。お願いはこの1回だけです。`;
   const human = { touches: humanNeeded ? 1 : 0, surface, fields: humanNeeded ? fields : [], finalButtons, message };
   if (![0, 1].includes(human.touches)) throw new CredentialPlanError('人の操作は1回までです');
-  const secret = { strategy, source: sourceOrder[0] || null, store, sourceOrder };
+  // passwordOrigin: パスワードの出どころ
+  const passwordOrigin = ['ai-generate-store', 'ai-typed-mail-reset'].includes(strategy) ? 'ai-generated'
+    : ['takeover-human-typed', 'human-login', 'card-new-item'].includes(strategy) ? 'human-typed'
+      : strategy === 'ai-source-order' && sourceOrder[0]?.type === 'service-mail' ? 'mail-initial' : 'unknown';
+  const secret = { strategy, source: sourceOrder[0] || null, store, sourceOrder, passwordOrigin };
   const steps = [], add = (who, what) => steps.push({ n: steps.length + 1, who, what });
   if (strategy === 'ai-typed-mail-reset' && selfStore === 'unknown') add('ai', '保管庫へ書けるかを確かめる（書ければ ai-generate-store に切り替える）');
   const actions = {
@@ -142,18 +147,25 @@ export function buildPlan(input, config) {
   } else add('ai', actions[strategy]);
   const completionStart = steps.length + 1;
   add('ai', `${humanNeeded ? actions[strategy] + '。' : ''}${humanNeeded && surface !== 'card' ? '人が' : 'AI が'}最後のボタンまで押したら、${flow === 'signup' ? '登録' : flow === 'reset' ? '再設定' : 'サインイン'}完了を画面で確かめる`);
-  add('ai', store === 'mail-reset' ? `置き場所 mail-reset：再設定メールが ${account} の AI が読める受信箱に届くことを確かめ、台帳の storeProof に受信箱のアドレスを書く`
-    : store ? `置き場所 ${store} の ${site.domain}・${account} の項目へ保存し、一覧で1件以上を確認する`
-      : '保存できない旨を台帳に書く。置き場所が無いまま完了と書かない');
-  add('ai', '作成時のセッションを使わず、新しいブラウザで置き場所だけを使ってサインイン（mail-reset は再設定から）する');
-  add('ai', '台帳に add → prove。保存の証拠・別環境サインインが揃うまで完了と書かない。秘密の値は記録しない');
-  const sourceText = sourceOrder.map((item, i) => `${i + 1}. ${item.type}（${item.store || '置き場所なし'}${item.title ? `・${item.title}` : ''}${item.usernameMasked ? `・${item.usernameMasked}` : ''}）${item.instruction || ''}`).join(' → ');
+  if (humanNeeded) {
+    if (aiMail) {
+      add('ai', `仕上げ：台帳に passwordOrigin=${passwordOrigin} で add → 人の入力直後に、AI が ${account} で再設定を自分で発行し、AI が作ったパスワードに置き換えて ${store} へ保存する → 新しいブラウザで保存ログインだけでサインインする → \`ai-account-ledger prove\`。人には聞かない`);
+    } else {
+      add('ai', `仕上げ：台帳に passwordOrigin=${passwordOrigin} で add → 人の1回の操作の中で、同じ画面で ${store} への保存まで行う。依頼は1回のまま増やさない。その後 AI が新しいブラウザで保存ログインだけでサインインを確かめて \`ai-account-ledger prove\``);
+    }
+  } else {
+    add('ai', store === 'mail-reset' ? `置き場所 mail-reset：再設定メールが ${account} の AI が読める受信箱に届くことを確かめ、台帳の storeProof に受信箱のアドレスを書く`
+      : `置き場所 ${store} の ${site.domain}・${account} の項目へ保存し、一覧で1件以上を確認する`);
+    add('ai', '作成時のセッションを使わず、新しいブラウザで置き場所だけを使ってサインイン（mail-reset は再設定から）する');
+    add('ai', `台帳に passwordOrigin=${passwordOrigin} で add → prove。保存の証拠・別環境サインインが揃うまで完了と書かない。秘密の値は記録しない`);
+  }
+  const sourceText = sourceOrder.map((item, i) => `${i + 1}. ${item.type}（${item.store || '（未設定）'}${item.title ? `・${item.title}` : ''}${item.usernameMasked ? `・${item.usernameMasked}` : ''}）${item.instruction || ''}`).join(' → ');
   const delegation = [
     `1. 確認コード・初期パスワードは ${account} の受信箱を作業中ブラウザで開いて取る。`,
     `2. ${actions[strategy]}。出どころの順：${sourceText}。`,
     `3. ${strategy === 'card-new-item' ? '入力カードは段取り表の③の時点で1回だけ出す' : '入力カードを出さない'}。同じカードを再発行しない。`,
     `4. 段取り表の手順を実行する。\n${steps.map(step => `${step.n}. ${step.who === 'ai' ? 'AI' : '人'}：${step.what}`).join('\n')}`,
-    `5. 完了の条件は段取り表の手順 ${completionStart}〜${steps.length}（${humanNeeded ? '⑤〜⑧：' : ''}画面での完了確認・保存・別環境サインイン・台帳 add → prove）。`,
+    `5. 完了の条件は段取り表の手順 ${completionStart}〜${steps.length}（${humanNeeded ? '⑤〜⑧：' : ''}画面での完了確認・保存・別環境サインイン・台帳 add → prove）。\n   または \`ai-account-ledger check --domain ${site.domain} --username ${account}\` が終了コード 0。`,
   ].join('\n');
   const skippedText = [input.inventorySkipped?.nonWeb ? `Web 以外 ${input.inventorySkipped.nonWeb}件` : '',
     input.inventorySkipped?.invalid ? `不正 URL ${input.inventorySkipped.invalid}件` : ''].filter(Boolean).join('・');
@@ -161,11 +173,13 @@ export function buildPlan(input, config) {
     { q: '既存ログイン', a: `${sameSite.length}件：${sameSite.map(item => `${item.store}・${item.title}・${item.usernameMasked}（${item.matchesAccount ? '一致' : '不一致'}）`).join('／') || 'なし'}${skippedText ? `（${skippedText}は対象外）` : ''}` },
     { q: 'カードが開くもの', a: card ? `${card.wouldOpen}（${card.usable ? '使える' : '使えない'}：${card.reason}）` : '入力カードなし' },
     { q: '出どころ', a: sourceText || '候補なし。AI が復旧する' },
-    { q: '置き場所', a: store || '保存できない：パスワードの置き場所が無い' },
+    { q: '置き場所', a: store },
     { q: '人の一点と有効時間', a: `${human.touches}回・${surface}${session ? `・${fields.join('／')}・${session.clockStartsAt}から${session.ttlMin}分（${session.ttlSource}）` : '・人待ちなし'}` },
+    { q: 'パスワードの出どころ', a: passwordOrigin },
+    { q: '完了の条件', a: `\`ai-account-ledger check --domain ${site.domain} --username ${account}\` が終了コード 0` },
   ];
   // account は委任先の受信箱指定として保持。一覧由来のユーザー名は表示用メタデータだけを伏せる。
-  return { version: 1, flow, url, account, actor: actorName, service, createdAt: input.now, site, sameSite, ledger, card, secret, human, session, steps, delegation, checks, unknowns };
+  return { version: 1, flow, url, account, actor: actorName, service, createdAt: input.now, site, sameSite, ledger, card, secret, human, session, steps, delegation, checks, unknowns, passwordOrigin };
 }
 
 export function renderPlan(plan) {

@@ -96,7 +96,7 @@ export async function main(args = process.argv.slice(2), { output = console.log,
     return 0;
   } catch (error) {
     if (error?.code === 'SQLITE_UNAVAILABLE') { output('この Node では読めない'); return 3; }
-    if (error instanceof CredentialPlanError) { output(`credential-plan: ${error.message}`); return 64; }
+    if (error instanceof CredentialPlanError) { output(`credential-plan: ${error.message}`); return error.exitCode || 64; }
     output('credential-plan: 入力または読み書きに失敗しました（秘密保護のため例外原文は出力しません）'); return 64;
   }
 }

@@ -22,7 +22,7 @@ test('正本の置換節は指定原稿と一致し、統合したrule-blockの�
   assert.ok(start >= 0);
   // 指示で渡された rule-section.md の原稿（9804 bytes、LF）のハッシュ。
   assert.equal(createHash('sha256').update(Buffer.from(master.slice(start)).subarray(0, 9804)).digest('hex'),
-    'eae9b3c2242b81912bbe81f257a151f861e3dec486a447665f340046d4d25175');
+    '4602d91562bfe12cd567e165c82248c77c938c91459ad755cc8699d53a5c9e82');
   assert.doesNotMatch(master, /^### AI が外部アカウントを作ったら/m);
   for (const id of ['fbb629243116f717', 'e30c309a9ce3b564', 'bf18c5a09aeaac39', '6aefa5e70259c98a']) {
     assert.ok(master.includes(`<a id="rule-${id}"></a>\n<!-- rule-block:${id} -->`));
@@ -41,7 +41,9 @@ test('事故30：同じ会社の別ドメインの個人用ログインにカー
   assert.equal(plan.human.touches, 0); assert.equal(plan.human.message, null); assert.equal(plan.session, null);
   assert.match(plan.unknowns.join('\n'), /保管庫へ書けるか未確認/);
   assert.match(plan.steps[0].what, /保管庫へ書けるかを確かめる/);
-  assert.equal(plan.checks.length, 5);
+  assert.equal(plan.checks.length, 7);
+  assert.equal(plan.passwordOrigin, 'ai-generated');
+  assert.match(plan.delegation, /ai-account-ledger check --domain rakuten\.com --username lahaina\.ushimado@gmail\.com.*終了コード 0/s);
   for (const text of [JSON.stringify(plan), renderPlan(plan)]) assert.ok(!text.includes(inventory[0].username));
   assert.match(renderPlan(plan), /ki\*\*\*@yahoo.co.jp/);
   assert.match(plan.delegation, /入力カードを出さない/); assert.doesNotMatch(plan.delegation, /必要なら/);
@@ -53,16 +55,19 @@ test('AI が読めないアカウントはテイクオーバー1回、時計の�
   assert.equal(plan.human.surface, 'takeover'); assert.equal(plan.session.ttlSource, 'default'); assert.equal(plan.session.ttlMin, 10);
   assert.match(plan.steps[0].what, /準備/); assert.match(plan.steps[1].what, /時計が動き出す手順/); assert.match(plan.steps[2].what, /その直後に人へ依頼/);
   assert.match(plan.steps[3].what, /2回目の依頼を送らない/);
-  assert.equal(plan.steps.length, 8); assert.match(plan.steps[4].what, /登録完了を画面で確かめる/);
+  assert.equal(plan.steps.length, 6); assert.match(plan.steps[4].what, /登録完了を画面で確かめる/);
   assert.match(plan.human.message, /確認に進む → 登録する」まで押してください/); assert.doesNotMatch(plan.human.message, /押さず/);
-  assert.match(plan.unknowns.join('\n'), /保存できない/);
-  assert.match(plan.steps.at(-3).what, /完了と書かない/);
+  assert.equal(plan.secret.store, 'secure-vault'); assert.equal(plan.passwordOrigin, 'human-typed');
+  assert.match(plan.human.message, /同じ画面で secure-vault への保存まで/);
+  assert.match(plan.steps.at(-1).what, /^仕上げ：.*依頼は1回のまま増やさない.*prove/);
+  assert.doesNotMatch(renderPlan(plan), /置き場所なし/);
 });
 
 test('新規カードと自己保存の優先順位、Claude Code の human-login', () => {
   const card = build({ inventory: [] });
   assert.equal(card.card.wouldOpen, 'new-item'); assert.equal(card.card.usable, true);
   assert.equal(card.secret.strategy, 'card-new-item'); assert.equal(card.human.touches, 1); assert.equal(card.human.surface, 'card');
+  assert.equal(card.passwordOrigin, 'human-typed'); assert.match(card.steps.at(-1).what, /^仕上げ：/);
   assert.match(card.human.message, /新しい項目として保存/);
   for (const inventory of [[], base.inventory]) {
     const own = build({ inventory, selfStore: 'yes' });
@@ -72,6 +77,15 @@ test('新規カードと自己保存の優先順位、Claude Code の human-logi
   const cc = build({ actor: 'claude-code', account: 'someone@example.com', selfStore: 'no' });
   assert.equal(cc.card, null); assert.equal(cc.secret.strategy, 'human-login'); assert.equal(cc.human.surface, 'human-login');
   assert.match(cc.delegation, /tools\/lib\/human-login.mjs/);
+  assert.equal(cc.secret.store, '1password'); assert.equal(cc.passwordOrigin, 'human-typed'); assert.doesNotMatch(renderPlan(cc), /置き場所なし/);
+});
+
+test('担当にも置き場所が無ければ段取り表を実行せず終了2にする', async () => {
+  const cfg = structuredClone(config); cfg.actors.fuwa.store = '';
+  assert.throws(() => buildPlan({ ...base, account: 'someone@example.com' }, cfg), error => error.message === '置き場所が決まらない段取り表は実行しない' && error.exitCode === 2);
+  const output = [];
+  assert.equal(await main(['plan', '--flow', 'signup', '--url', url, '--account', 'someone@example.com', '--actor', 'fuwa', '--json'], { config: cfg, output: text => output.push(text) }), 2);
+  assert.match(output.join('\n'), /置き場所が決まらない段取り表は実行しない/);
 });
 
 test('signin/reset：一致項目から全件を並べ、AI 作成の台帳から人へ戻さない', () => {
