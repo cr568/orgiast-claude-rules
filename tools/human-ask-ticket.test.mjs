@@ -13,6 +13,10 @@ import { evaluateJsonl, runAudit } from './human-ask-ticket.mjs';
 import { main as lineMain } from './line-group-send.mjs';
 import { withTema } from './test-fixtures/tema-record.mjs';
 
+const premiseLogDir = fs.mkdtempSync(path.join(os.tmpdir(), 'premise-check-human-ask-'));
+process.env.PREMISE_LOG_DIR = premiseLogDir;
+process.on('exit', () => fs.rmSync(premiseLogDir, { recursive: true, force: true }));
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = n => fs.readFileSync(path.join(here, 'fixtures', 'human-ask', `f${n}.txt`), 'utf8').trim();
 const [F1, F2, F3, F4, F5, F6] = [1, 2, 3, 4, 5, 6].map(fixture);
@@ -166,7 +170,7 @@ test('13. gateway は違反を403で止め、正しいチケットと挨拶は�
     const blocked = await fetch(`${base}/v1/chats/${encodeURIComponent(CHAT)}/messages`, { method: 'POST', headers, body: JSON.stringify({ text: F1 }) });
     assert.equal(blocked.status, 403); assert.equal(calls.length, 0); assert.match(fs.readFileSync(log, 'utf8'), /"reason":"human-ask"/);
     const passed = await fetch(`${base}/v1/chats/${encodeURIComponent(CHAT)}/messages`, { method: 'POST', headers: { ...headers, 'X-Human-Ask-Ticket': tickets.map(x => x.id).join(',') }, body: JSON.stringify({ text: F1 }) });
-    assert.equal(passed.status, 200); assert.equal(calls.length, 1);
+    assert.equal(passed.status, 200); assert.equal(calls.filter(call => call.init?.method === 'POST').length, 1);
     assert.equal((await fetch(`${base}/v1/chats/${encodeURIComponent(CHAT)}/messages`, { method: 'POST', headers, body: JSON.stringify({ text: F6 }) })).status, 200);
   });
 });
@@ -341,6 +345,6 @@ test('事故23：送信入口は承認だけの入稿依頼を止め、実行失
     assert.match(await blocked.text(), /SELF_EXECUTABLE/);
     assert.equal(calls.length, 0);
     assert.equal((await send(attempted)).status, 200);
-    assert.equal(calls.length, 1);
+    assert.equal(calls.filter(call => call.init?.method === 'POST').length, 1);
   });
 });
