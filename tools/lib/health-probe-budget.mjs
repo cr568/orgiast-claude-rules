@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { scriptName, usageOrigin } from './usage-origin.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -98,7 +99,7 @@ export function reportProbeDecision(decision, { provider, home = process.env.ORG
       const already = rows.some(line => {
         try { const row = JSON.parse(line.replace(/^\uFEFF/, '')); return row.status === 'probe_budget' && probeDay(Date.parse(row.t)) === probeDay(now); } catch { return false; }
       });
-      if (!already) fs.appendFileSync(ledger, JSON.stringify({ t: new Date(now).toISOString(), provider: 'none', model: 'none', status: 'probe_budget', category: 'health_probe', cap: decision.cap, calls: decision.used }) + '\n');
+      if (!already) fs.appendFileSync(ledger, JSON.stringify({ t: new Date(now).toISOString(), ...usageOrigin({ callerScript: scriptName(process.argv[1]) }), provider: 'none', model: 'none', status: 'probe_budget', category: 'health_probe', cap: decision.cap, calls: decision.used }) + '\n');
     });
   } catch {}
   return 75;

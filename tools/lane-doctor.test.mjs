@@ -733,6 +733,20 @@ test('runProbe labels ordinary and Codex health checks; explicit grok probes use
   }
 });
 
+test('OpenRouter の成功 probe は同じモデルで30分だけ再利用する', async t => {
+  const home = fixture(t);
+  let probes = 0;
+  const options = { home, platform: 'linux', providers: ['openrouter'],
+    probe: async () => { probes++; return { code: 0, text: 'PONG' }; },
+    notify: async () => ({ delivered: 'test' }) };
+  await laneDoctorProbe({ ...options, now });
+  const again = await laneDoctorProbe({ ...options, now: now + 29 * 60_000 });
+  assert.equal(probes, 1);
+  assert.equal(again.lanes.openrouter.lastProbeOkAt, new Date(now).toISOString());
+  await laneDoctorProbe({ ...options, now: now + 30 * 60_000 });
+  assert.equal(probes, 2);
+});
+
 test('budget refusal and shared probes preserve the previous lane without refreshing probedAt', async t => {
   for (const [code, marker, skipped] of [[75, '[probe-budget]', 'probe_budget'], [0, '[probe-shared]', 'probe_shared'], [1, '[probe-shared]', 'probe_shared']]) {
     const h = fixture(t);

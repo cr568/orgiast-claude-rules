@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // 安い provider の設定は spawn する子プロセスだけに注入する。process.env や Claude の設定ファイルは変更しない。
+import { enforceDailyCap } from './lib/llm-daily-cap.mjs';
 import { decideProbe, recordProbeResult, reportProbeDecision } from './lib/health-probe-budget.mjs';
 import { usageCategory } from './llm-category.mjs';
 import { OPENROUTER_ANTHROPIC_BASE, GATEWAY_MODELS, gatewayModel } from './provider-routing.mjs';
@@ -275,6 +276,10 @@ async function main(args) {
   if (healthProbe) {
     const code = reportProbeDecision(decideProbe({ provider: providerName, file: probeFile }), { provider: providerName, home });
     if (code !== null) return code;
+    const meta = usageCategory({ category: 'health_probe', caller: 'cheap-code.mjs' });
+    try { await enforceDailyCap({ home, category: 'health_probe', meta, ledger: path.join(home, '.claude', 'executor-usage.jsonl') }); }
+    catch (error) { console.error(error.message); return error.exitCode || 75; }
+
   }
   const model = gatewayModel(providerName, parsed.model || config.defaultModel);
   const billingProvider = config.billingProvider || config.provider;
