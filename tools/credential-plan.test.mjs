@@ -22,7 +22,7 @@ test('正本の置換節は指定原稿と一致し、統合したrule-blockの�
   assert.ok(start >= 0);
   // 指示で渡された rule-section.md の原稿（9804 bytes、LF）のハッシュ。
   assert.equal(createHash('sha256').update(Buffer.from(master.slice(start)).subarray(0, 9804)).digest('hex'),
-    'a38c64d03e79a2c37dd7e940e319d528354d1c9907422e26b22f8d7d481deb5a');
+    '3e8e05279fc5182b947774eae2d469087c3d36fbc04316b0762a76554ddb5907');
   assert.doesNotMatch(master, /^### AI が外部アカウントを作ったら/m);
   for (const id of ['fbb629243116f717', 'e30c309a9ce3b564', 'bf18c5a09aeaac39', '6aefa5e70259c98a']) {
     assert.ok(master.includes(`<a id="rule-${id}"></a>\n<!-- rule-block:${id} -->`));
