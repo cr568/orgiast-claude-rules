@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isEntry } from './is-entry.mjs';
-import { loadAccountConfig, resolveLedgerDir, readLedger, findAccount, writeCard, secretKey, suggestNextAction, sweepOverdue, renderOverdueTable } from './lib/ai-account-ledger.mjs';
+import { loadAccountConfig, resolveLedgerDir, readLedger, findAccount, writeCard, secretKey, suggestNextAction, sweepOverdue, interceptorAccountEvents, sweepMissingCards, renderOverdueTable } from './lib/ai-account-ledger.mjs';
 import { redactSecrets } from './lib/need-resolver.mjs';
 
 export function main(args = process.argv.slice(2), { output = console.log, env = process.env, home, now = new Date().toISOString(), notify } = {}) {
@@ -47,10 +47,19 @@ export function main(args = process.argv.slice(2), { output = console.log, env =
       if (allEntries.some(entry => entry.file === dir && entry.validation.problems.includes('台帳ディレクトリを読めません'))) throw new Error('台帳ディレクトリを読めません');
       const overdueMinutes = options['overdue-minutes'] ? Number(options['overdue-minutes']) : undefined;
       if (overdueMinutes != null && (!Number.isFinite(overdueMinutes) || overdueMinutes < 0)) { say('overdue-minutes が不正です'); return 64; }
-      const { overdue } = sweepOverdue(allEntries, config, { now, overdueMinutes });
+      const { overdue: cardOverdue } = sweepOverdue(allEntries, config, { now, overdueMinutes });
+      const interceptorStatePath = options['interceptor-state'] || path.join(home || env.USERPROFILE || os.homedir(), '.claude', 'ai-ask-interceptor', 'state.json');
+      let missingCards = [], interceptorWarning = '';
+      if (fs.existsSync(interceptorStatePath)) {
+        try {
+          const interceptorState = JSON.parse(fs.readFileSync(interceptorStatePath, 'utf8'));
+          missingCards = sweepMissingCards(interceptorAccountEvents(interceptorState), allEntries, config, { now, overdueMinutes });
+        } catch { interceptorWarning = '見張りの状態を読めない'; }
+      }
+      const overdue = [...cardOverdue, ...missingCards];
       fs.mkdirSync(dir, { recursive: true });
       const overdueFile = path.join(dir, '_overdue.md');
-      const table = renderOverdueTable(overdue, now, config);
+      const table = renderOverdueTable(overdue, now, config) + (interceptorWarning ? `\n${interceptorWarning}\n` : '');
       fs.writeFileSync(overdueFile, table);
       say(table.trimEnd());
       // kim-inbox: check existing writer patterns
@@ -61,20 +70,20 @@ export function main(args = process.argv.slice(2), { output = console.log, env =
       const inboxPath = options.inbox;
       for (const entry of overdue) {
         const card = entry.card;
-        const key = `${card.domain}__${card.username || card.signupEmail}`;
+        const key = entry.missingCard ? `event:${entry.eventKey}` : `${card.domain}__${card.username || card.signupEmail}`;
         const lastWritten = written[key];
         const twentyFourHours = 24 * 60 * 60 * 1000;
         if (!lastWritten || Date.parse(now) - Date.parse(lastWritten) >= twentyFourHours) {
           written[key] = now;
-          const next = suggestNextAction(card, config).message;
-          const line = `保存漏れ: ${card.service || '?'}・${card.domain}・${maskUsernameLocal(card.username || card.signupEmail || '')}（${card.createdBy || '?'}・${card.createdAt}）→ ${next}`;
+          const next = entry.missingCard ? '`ai-account-ledger add --password-origin <分かる値か unknown>` でカードを作り、next の手順で保存まで' : suggestNextAction(card, config).message;
+          const line = `${entry.missingCard ? '台帳カードなし' : '保存漏れ'}: ${card.service || '?'}・${card.domain}・${maskUsernameLocal(card.username || card.signupEmail || '')}（${card.createdBy || '?'}・${card.createdAt}）→ ${next}`;
           if (inboxPath) fs.appendFileSync(inboxPath, `${now}: ${line}\n`);
           else (notify || notifyKimInbox)({ home, env, line, key });
           say(line);
         }
       }
       // Remove resolved cards from state
-      const currentKeys = new Set(overdue.map(e => `${e.card.domain}__${e.card.username || e.card.signupEmail}`));
+      const currentKeys = new Set(overdue.map(e => e.missingCard ? `event:${e.eventKey}` : `${e.card.domain}__${e.card.username || e.card.signupEmail}`));
       for (const key of Object.keys(written)) { if (!currentKeys.has(key)) delete written[key]; }
       state.written = written;
       fs.mkdirSync(path.dirname(statePath), { recursive: true }); fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n');

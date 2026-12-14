@@ -143,3 +143,32 @@ test('sweep は --inbox が無ければ既存 kim-inbox 書き手を初回と24�
   assert.equal(call('2026-12-15T00:16:00Z'), 2); assert.equal(notified.length, 2);
   assert.match(notified[0].line, /保存漏れ/); assert.doesNotMatch(notified[0].line, /password/i);
 });
+
+test('sweep は見張りの作成検出を台帳カードなし→不完全カード→prove完了まで追う', t => {
+  const dir = temp(t), state = path.join(dir, 'sweep-state.json'), interceptor = path.join(dir, 'interceptor.json'), inbox = path.join(dir, 'inbox.txt'), output = [];
+  const secret = 'RAKUTEN_FIXTURE_PASSWORD_MUST_NOT_LEAK';
+  fs.writeFileSync(interceptor, JSON.stringify({ chats: { rakuten: { accountEvents: {
+    'rakuten.co.jp+lahaina.ushimado@gmail.com': { domain: 'rakuten.co.jp', service: '楽天', username: 'lahaina.ushimado@gmail.com', firstAt: '2026-12-14T00:00:00Z', resolvedAt: null, fixturePassword: secret }
+  } } } }));
+  const call = () => main(['sweep', '--dir', dir, '--state', state, '--inbox', inbox, '--interceptor-state', interceptor], { output: text => output.push(text), now: '2026-12-14T00:16:00Z', env: {} });
+  assert.equal(call(), 2);
+  assert.match(fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8'), /台帳カードなし/);
+  assert.match(fs.readFileSync(inbox, 'utf8'), /台帳カードなし/);
+  writeCard(dir, { service: '楽天', domain: 'rakuten.co.jp', username: 'different@example.com', createdBy: 'test', createdAt: '2026-12-14T00:00:00Z', status: 'not-ai-created' });
+  assert.equal(call(), 2); assert.match(fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8'), /台帳カードなし/);
+  assert.equal(main(['add', '--dir', dir, '--service', '楽天', '--domain', 'rakuten.co.jp', '--username', 'lahaina.ushimado@gmail.com', '--created-by', 'ふわ', '--password-origin', 'unknown'], { output: () => {}, now: '2026-12-14T00:00:00Z', env: {} }), 0);
+  assert.equal(call(), 2);
+  const incomplete = fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8');
+  assert.doesNotMatch(incomplete, /台帳カードなし/); assert.match(incomplete, /保存の証拠/);
+  assert.equal(main(['prove', '--dir', dir, '--domain', 'rakuten.co.jp', '--username', 'lahaina.ushimado@gmail.com', '--store', 'secure-vault', '--proof', '一覧に1件', '--fresh-signin-context', '新しいブラウザ'], { output: () => {}, now: '2026-12-14T00:17:00Z', env: {} }), 0);
+  assert.equal(call(), 0); assert.match(fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8'), /保存漏れ 0件/);
+  for (const text of [...output, fs.readFileSync(interceptor, 'utf8').replace(secret, ''), fs.readFileSync(inbox, 'utf8'), fs.readFileSync(state, 'utf8'), fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8')]) assert.doesNotMatch(text, new RegExp(secret));
+});
+
+test('sweep は見張り状態が無い時は黙って続け、壊れている時は診断行だけを書く', t => {
+  const dir = temp(t), state = path.join(dir, 'state.json'), missing = path.join(dir, 'missing.json'), broken = path.join(dir, 'broken.json');
+  fs.writeFileSync(broken, '{broken');
+  const call = file => main(['sweep', '--dir', dir, '--state', state, '--interceptor-state', file], { output: () => {}, now: '2026-12-14T00:16:00Z', env: {} });
+  assert.equal(call(missing), 0); assert.doesNotMatch(fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8'), /見張りの状態を読めない/);
+  assert.equal(call(broken), 0); assert.match(fs.readFileSync(path.join(dir, '_overdue.md'), 'utf8'), /見張りの状態を読めない/);
+});

@@ -147,13 +147,48 @@ export function sweepOverdue(entries, config = loadAccountConfig(), { now = new 
   return { overdue, cutoff: new Date(cutoff).toISOString() };
 }
 
+export function interceptorAccountEvents(state) {
+  const found = [];
+  const visit = (value, location = '') => {
+    if (!value || typeof value !== 'object') return;
+    if (value.accountEvents && typeof value.accountEvents === 'object' && !Array.isArray(value.accountEvents)) {
+      for (const [key, event] of Object.entries(value.accountEvents)) found.push({ key: `${location}${key}`, event });
+    }
+    for (const [key, child] of Object.entries(value)) {
+      if (key !== 'accountEvents' && child && typeof child === 'object') visit(child, `${location}${key}/`);
+    }
+  };
+  visit(state);
+  return found;
+}
+
+export function sweepMissingCards(events, entries, config = loadAccountConfig(), { now = new Date().toISOString(), overdueMinutes } = {}) {
+  const cutoff = Date.parse(now) - (overdueMinutes ?? config.sweepOverdueMinutes ?? 15) * 60_000;
+  return events.filter(({ event }) => {
+    if (!event || event.resolvedAt) return false;
+    const identity = event.username || event.signupEmail || event.email;
+    const candidates = findAccount(entries, { ...event, username: identity });
+    const matches = identity ? candidates.filter(({ card }) => [card.username, card.signupEmail].some(value => String(value || '').toLowerCase() === String(identity).toLowerCase())) : candidates;
+    if (matches.length) return false;
+    const detectedAt = Date.parse(event.firstAt);
+    return Number.isFinite(detectedAt) && detectedAt <= cutoff;
+  }).map(({ key, event }) => ({
+    eventKey: key,
+    card: { service: event.service, domain: event.domain, username: event.username || event.signupEmail || event.email, signupEmail: event.signupEmail || event.email, createdBy: event.createdBy || '見張り', createdAt: event.firstAt },
+    validation: { missing: ['台帳カードなし'], problems: [], complete: false },
+    missingCard: true,
+  }));
+}
+
 export function renderOverdueTable(overdue, now = new Date().toISOString(), config = loadAccountConfig()) {
   if (!overdue.length) return `保存漏れ 0件（確認時刻: ${now}）\n`;
   const rows = overdue.map(e => {
     const card = e.card;
     const elapsed = Math.round((Date.parse(now) - Date.parse(card.createdAt)) / 60_000);
     const missing = e.validation.missing.join('、') || e.validation.problems.join('、');
-    const next = suggestNextAction(card, config).message;
+    const next = e.missingCard
+      ? '`ai-account-ledger add --password-origin <分かる値か unknown>` でカードを作り、next の手順で保存まで'
+      : suggestNextAction(card, config).message;
     const username = maskUsername(card.username || card.signupEmail || '');
     return `| ${card.service || '?'} | ${card.domain || '?'} | ${username} | ${card.createdBy || '?'} | ${card.createdAt || '?'} | ${elapsed}分 | ${missing} | ${next} |`;
   });
