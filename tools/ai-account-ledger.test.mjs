@@ -69,6 +69,7 @@ test('ドメイン・サービス・ユーザー名を優先順で照合する',
   assert.equal(findAccount(entries, { domain: 'control.beds24.com', username: 'testowner01' }).length, 1);
   assert.equal(findAccount(entries, { domain: 'beds24.com', username: 'missing' }).length, 2);
   assert.equal(findAccount(entries, { domain: 'beds24.com', username: 'other@example.com' }).length, 1);
+  assert.equal(findAccount(entries, { domain: 'beds24.com', signupEmail: 'other@example.com' }).length, 1);
   assert.equal(findAccount(entries, { service: 'BEDS24' }).length, 2);
   assert.equal(findAccount(entries, { domain: 'other.com', service: 'Beds24' }).length, 0);
 });

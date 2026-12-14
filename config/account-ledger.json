@@ -8,5 +8,5 @@
   "mailEventsPost": false,
   "sweepOverdueMinutes": 15,
   "aiMailboxes": ["lahaina.ushimado@gmail.com", "kim@orgiast.jp", "seisaku-team@orgiast.jp"],
-  "serviceAliases": { "beds24": "beds24.com", "ジモティー": "jmty.jp", "plaud": "plaud.ai", "netlify": "netlify.com", "cursor": "cursor.com" }
+  "serviceAliases": { "楽天": "rakuten.co.jp", "Amazon": "amazon.co.jp", "アマゾン": "amazon.co.jp", "Indeed": "indeed.com", "Beds24": "beds24.com", "ジモティー": "jmty.jp", "plaud": "plaud.ai", "netlify": "netlify.com", "cursor": "cursor.com" }
 }

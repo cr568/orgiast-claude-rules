@@ -81,10 +81,11 @@ export function registrableDomain(host) {
   const suffix = labels.slice(-2).join('.');
   return labels.slice(/^(?:co|ne|or|ac|go|ed|gr|lg)\.jp$|^(?:com|net|org|edu|gov)\.au$|^(?:co|org|ac|gov|net)\.uk$|^co\.(?:nz|kr|in|za)$/.test(suffix) ? -3 : -2).join('.');
 }
-export function findAccount(entries, { domain, service, username } = {}) {
+export function findAccount(entries, { domain, service, username, signupEmail } = {}) {
   const lower = s => String(s || '').toLowerCase();
   const matches = entries.filter(({ card }) => domain ? matchDomain(card.domain, domain) : Boolean(service && lower(card.service) === lower(service)));
-  const narrowed = username ? matches.filter(({ card }) => [card.username, card.signupEmail].some(v => lower(v) === lower(username))) : matches;
+  const identity = username || signupEmail;
+  const narrowed = identity ? matches.filter(({ card }) => [card.username, card.signupEmail].some(v => lower(v) === lower(identity))) : matches;
   return narrowed.length ? narrowed : matches;
 }
 const safeName = value => String(value || 'unknown').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/g, '_').slice(0, 120);

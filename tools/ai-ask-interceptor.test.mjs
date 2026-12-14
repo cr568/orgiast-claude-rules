@@ -80,6 +80,26 @@ test('保存漏れの送信条件：enforceとscope承認のみ、再掲間隔�
   }
 });
 
+test('2つ目のふわチャットは作成を検知するが、そのチャット宛て承認がなければ送信しない', async t => {
+  const second = config.chats[1];
+  assert.equal(config.chats.length, 2);
+  const created = message('rakuten-created', '楽天の登録が完了しました。会員登録：完了（lahaina.ushimado@gmail.com）', { timestamp: '2026-12-12T04:00:00Z' });
+  const make = (mode, approvals = []) => setup(t, {
+    listMessages: async chatID => ({ items: chatID === second.chatID ? [created] : [] }),
+    gmailSearch: async () => ({ messages: [] }), readApprovals: () => approvals,
+  }, { mode, now: '2026-12-12T04:16:00Z', since: '2026-12-12T03:00:00Z', accountConfig, config });
+
+  const enforce = make('enforce', [approval()]);
+  await run(enforce.opts, enforce.deps);
+  const enforceRow = accountRows(enforce)[0];
+  assert.equal(enforceRow.chatID, second.chatID); assert.equal(enforceRow.posted, false); assert.equal(enforceRow.reason, '承認記録なし'); assert.equal(enforce.sent.length, 0);
+
+  const shadow = make('shadow');
+  await run(shadow.opts, shadow.deps);
+  const shadowRow = accountRows(shadow)[0];
+  assert.equal(shadowRow.chatID, second.chatID); assert.equal(shadowRow.posted, false); assert.equal(shadowRow.reason, 'shadow'); assert.equal(shadow.sent.length, 0);
+});
+
 test('メール単独候補は記録のみ、同一domainのチャット事象があれば統合して送信する', async t => {
   const mail = { id: 'mail-only', from: 'no-reply@mock-signup.test', subject: 'Welcome to TurboScribe! 🚀', timestamp: '2026-12-12T04:00:00Z' };
   const only = accountSetup(t, { listMessages: async () => ({ items: [] }), gmailSearch: async () => ({ messages: [mail] }), readApprovals: () => [approval()] }, { mode: 'enforce' });
@@ -224,7 +244,7 @@ function sandbox(t) {
 }
 function setup(t, overrides = {}, options = {}) {
   const home = sandbox(t), sent = [];
-  const opts = { home, reports: path.join(home, 'reports'), state: path.join(home, 'state.json'), now: NOW, env: {}, config, hostname: 'test', ledgerDir: path.join(home, 'accounts'), ...options };
+  const opts = { home, reports: path.join(home, 'reports'), state: path.join(home, 'state.json'), now: NOW, env: {}, config: { ...config, chats: [config.chats[0]] }, hostname: 'test', ledgerDir: path.join(home, 'accounts'), ...options };
   const deps = { llm: null, llm2: null, listMessages: async () => ({ items: [message('x02', X02), message('n01', N01)] }),
     searchBeeper: async () => ({ items: [{ text: `Microsoftのセキュリティコード: ${OTP}`, timestamp: '2026-12-12T02:58:00Z' }] }),
     readApprovals: () => [], beeperSend: async x => { sent.push(x); return { ok: true, messageID: 'sent-1' }; }, ...overrides };
