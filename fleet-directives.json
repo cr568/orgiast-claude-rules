@@ -61,6 +61,16 @@
       "expiresAt": "2026-12-16T22:24:08.451Z"
     },
     {
+      "id": "run-20261215-222447-3358",
+      "kind": "run",
+      "targets": "18",
+      "why": "stale_report 自動復旧",
+      "task": "fleet-sheet-report",
+      "createdBy": "user",
+      "createdAt": "2026-12-15T22:24:47.925Z",
+      "expiresAt": "2026-12-17T22:24:47.925Z"
+    },
+    {
       "id": "prompt-20261216-064457-4918",
       "kind": "prompt",
       "targets": "DELL",
