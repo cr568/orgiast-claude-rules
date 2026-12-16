@@ -515,10 +515,30 @@ export function appendOauthRefreshFailure(usage, error) {
   return { ...usage, reason: `${String(usage?.reason || 'usage-unknown')} / oauth-refresh 失敗: ${detail || 'unknown'}` };
 }
 
+// HTTP 429（一時的なレート制限）で usage API が失敗すると、hourly fork が
+// 全件 skipped になり、修復TODOが自動起票される（2026-12-16 実測: 3回失敗の通知）。
+// retryAfterSeconds があればそれに従い、最大3回まで再試行する。
+// io.usageRetryMs でテスト側から再試行間隔を上書きできる（0 で即時再試行）。
+const TRANSIENT_USAGE_ERROR = /^HTTP (?:408|429|5\d{2})\b/;
+
+async function fetchUsageWithRetry(fetchUsage, { home, fetchImpl }, { retries = 3, baseDelayMs = 20_000, maxDelayMs = 60_000 } = {}) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const result = await fetchUsage({ home, fetchImpl });
+    if (result?.available) return result;
+    const isTransient = TRANSIENT_USAGE_ERROR.test(String(result?.reason ?? ''));
+    if (!isTransient || attempt >= retries) return result;
+    const delay = result?.retryAfterSeconds != null
+      ? Math.min(result.retryAfterSeconds * 1000, maxDelayMs)
+      : baseDelayMs;
+    if (delay > 0) await new Promise(r => setTimeout(r, delay));
+  }
+}
+
 export async function fetchHourlyPlanUsage(home, io = {}) {
   const fetchUsage = io.fetchClaudePlanUsage ?? fetchClaudePlanUsage;
   const fetchImpl = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(15000) });
-  let usage = await fetchUsage({ home, fetchImpl });
+  const retryOpts = io.usageRetryMs != null ? { baseDelayMs: Math.max(0, Number(io.usageRetryMs)) } : {};
+  let usage = await fetchUsageWithRetry(fetchUsage, { home, fetchImpl }, retryOpts);
   if (usage?.available) return usage;
   // credentials: ENOENT = .credentials.json が存在しない（このPCはClaude APIを直接使わない）。
   // シートガードも blocked:false で通しているので、使用量チェックでブロックしない。
@@ -528,7 +548,7 @@ export async function fetchHourlyPlanUsage(home, io = {}) {
   if (!usageNeedsOauthRefresh(usage, { home, now, readExpiresAt: io.readOauthExpiresAt ?? readOauthExpiresAt })) return usage;
   try { await (io.refreshClaudeOauth ?? refreshClaudeOauthViaCli)({ home, executable: io.executable, execFile: io.execFile ?? execFileAsync, env: process.env }); }
   catch (error) { return appendOauthRefreshFailure(usage, error); }
-  return await fetchUsage({ home, fetchImpl });
+  return await fetchUsageWithRetry(fetchUsage, { home, fetchImpl }, retryOpts);
 }
 
 export async function executeHourlyFork(record, { timeoutMs, resultFile, previous = [], nextStep = '', standingPermission }, io = {}) {
