@@ -2,8 +2,10 @@
 import { ensureKimEditor } from './lib/kim-editor.mjs';
 // 任意のローカルファイルを Drive フォルダへ DWD でアップロードする。
 // 使い方: node tools/drive-upload.mjs --file <path> --folder <folderId> [--name <name>] [--as <email>] [--authuser <開く人のメール>]
+//         node tools/drive-upload.mjs --file <path> --file-id <id> [--as <email>]
 // Office/CSV は既定で Google Workspace 形式へ変換する。社外から元形式を指定された場合だけ --keep-format を使う。
 // 他人宛は --share <相手のメール> を付ける（--share-role で権限指定）。
+// gb-reports フォルダへアップロード時は同名ファイルを検索し、あれば内容更新（PATCH）、無ければ新規作成する。--file-id を指定するとフォルダを問わずそのIDを更新する。
 import { shareAndRecord, shareRecipients } from './lib/drive-share.mjs';
 import { workspaceUrl } from './lib/workspace-url.mjs';
 import { readFileSync, existsSync } from 'node:fs';
@@ -11,6 +13,7 @@ import { basename, extname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { isEntry } from './is-entry.mjs';
 import { getDriveToken, driveApi, defaultDriveKeyPath } from './lib/drive-auth.mjs';
+import { findByTitle } from './lib/drive-files.mjs';
 
 const MIME = {
   '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
@@ -36,14 +39,14 @@ export function parseArgs(argv) {
     if (!arg.startsWith('--')) throw new Error(`unexpected argument: ${arg}`);
     const key = arg.slice(2);
     if (key === 'keep-format') { out[key] = true; continue; }
-    if (!['file', 'folder', 'name', 'as', 'authuser', 'share', 'share-role'].includes(key)) throw new Error(`unknown option: ${arg}`);
+    if (!['file', 'folder', 'name', 'as', 'authuser', 'share', 'share-role', 'file-id'].includes(key)) throw new Error(`unknown option: ${arg}`);
     const value = argv[i + 1];
     if (value === undefined || value.startsWith('--')) throw new Error(`missing value for ${arg}`);
     out[key] = value;
     i += 1;
   }
   if (!out.file) throw new Error('--file is required');
-  if (!out.folder) throw new Error('--folder is required');
+  if (!out.folder && !out['file-id']) throw new Error('--folder (or --file-id) is required');
   return out;
 }
 
@@ -85,28 +88,66 @@ export function resolveAs(args, env = process.env, gitEmail = () => execFileSync
   return email;
 }
 
-export async function upload({ file, folder, name, as, authuser = as, keyPath, share, 'share-role': shareRole, 'keep-format': keepFormat = false }) {
-  workspaceUrl('https://drive.google.com/', authuser);
-  if (share) shareRecipients(share, shareRole);
-  const content = readFileSync(file);
-  const token = await getDriveToken({ impersonate: as, keyPath });
-  const boundary = `drive-upload-${Date.now().toString(36)}`;
+export async function upload({ file, folder, name, as, authuser = as, keyPath, share, 'share-role': shareRole, 'keep-format': keepFormat = false, 'file-id': fileId, _driveApi = driveApi, _findByTitle = findByTitle, _readFileSync = readFileSync, _getDriveToken = getDriveToken, _ensureKimEditor = ensureKimEditor, _workspaceUrl = workspaceUrl, _shareRecipients = shareRecipients, _shareAndRecord = shareAndRecord } = {}) {
+  _workspaceUrl('https://drive.google.com/', authuser);
+  if (share) _shareRecipients(share, shareRole);
+  const content = _readFileSync(file);
+  const token = await _getDriveToken({ impersonate: as, keyPath });
   const plan = uploadPlan(file, name || basename(file), keepFormat);
+
+  // --file-id: 指定IDを PATCH 更新（新規作成しない）
+  if (fileId) {
+    return await updateFile(token, content, as, authuser, plan, fileId, _driveApi, _ensureKimEditor);
+  }
+
+  const gbReportsFolderId = process.env.GREPORTS_FOLDER_ID || '1EP6VG3SCbL8ftslzV4079OHhFzpP-OVi';
+  if (folder === gbReportsFolderId) {
+    let existing;
+    try {
+      existing = await _findByTitle(token, plan.metadata.name, folder);
+    } catch (err) {
+      throw new Error(`Drive 検索失敗: ${err.message}`);
+    }
+    if (existing.length > 0) {
+      const latest = existing[0];
+      const duplicates = existing.map(f => f.id);
+      const result = await updateFile(token, content, as, authuser, plan, latest.id, _driveApi, _ensureKimEditor);
+      if (duplicates.length > 1) {
+        console.error(`重複ファイルID (${duplicates.length}件): ${duplicates.join(', ')}`);
+        result.duplicates = duplicates;
+      }
+      return result;
+    }
+  }
+
+  // 新規作成（multipart POST）
+  const boundary = `drive-upload-${Date.now().toString(36)}`;
   const body = buildMultipartBody({
     metadata: { ...plan.metadata, parents: [folder] },
     content,
     mimeType: plan.sourceMimeType,
     boundary,
   });
-  const res = await driveApi(token, 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name', {
+  const res = await _driveApi(token, 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name', {
     method: 'POST',
     headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
     body,
   });
   const json = await res.json();
-  await ensureKimEditor(json.id, { actingUser: as, token, created: true });
-  if (share) await shareAndRecord({ fileId: json.id, emails: share, role: shareRole, auth: token, name: json.name });
-  return { id: json.id, name: json.name, converted: plan.converted, url: uploadedFileUrl(json.id, plan.metadata.mimeType, authuser), accountInstruction: `${authuser} で開いてください` };
+  await _ensureKimEditor(json.id, { actingUser: as, token, created: true });
+  if (share) await _shareAndRecord({ fileId: json.id, emails: share, role: shareRole, auth: token, name: json.name });
+  return { id: json.id, name: json.name, converted: plan.converted, url: uploadedFileUrl(json.id, plan.metadata.mimeType, authuser), accountInstruction: `${authuser} で開いてください`, mode: 'created' };
+}
+
+async function updateFile(token, content, as, authuser, plan, fileId, _driveApi, _ensureKimEditor) {
+  const res = await _driveApi(token, `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media&supportsAllDrives=true`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': plan.sourceMimeType },
+    body: content,
+  });
+  const json = await res.json();
+  await _ensureKimEditor(json.id, { actingUser: as, token, created: false });
+  return { id: json.id, name: json.name, converted: plan.converted, url: uploadedFileUrl(json.id, plan.metadata.mimeType, authuser), accountInstruction: `${authuser} で開いてください`, mode: 'updated' };
 }
 
 async function main() {
