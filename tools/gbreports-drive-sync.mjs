@@ -202,6 +202,21 @@ export function mergePreservedUsageSections(generated, existingText) {
   return result;
 }
 
+/**
+ * 既存の保持対象節を合成して usage Markdown を書き込む。
+ * 既存ファイルが無い、または読めない場合は生成本文だけを書き込む。
+ * 書き込み自体の失敗は従来どおり呼び出し元へ通知する。
+ */
+export function writePreservedUsageMarkdown(usagePath, generated) {
+  let existing = null;
+  try {
+    existing = readFileSync(usagePath, 'utf8');
+  } catch {
+    // 初回作成や一時的な読み取り失敗では、従来どおり生成本文だけを書く。
+  }
+  writeFileSync(usagePath, mergePreservedUsageSections(generated, existing), 'utf8');
+}
+
 async function buildUsageMarkdown(fallbackReason, pc) {
   // 標準の収集（cc-usage-standard v1）があればそれを使う。間隔待ちの回は既存の usage-<PC>.md をそのまま使う
   // 自己取得（cc-usage-self-collect.mjs・30分間隔・limits 全要素の追加節つき）があればそちらを優先する
@@ -749,8 +764,7 @@ async function main() {
   // 通常実行: usage 取得 + summary/latest 同期 + data-011 同期
   const usagePath = join(SRC_DIR, `usage-${args.pc}.md`);
   const generated = await buildUsageMarkdown(args.reason, args.pc);
-  const existing = existsSync(usagePath) ? readFileSync(usagePath, 'utf8') : null;
-  writeFileSync(usagePath, mergePreservedUsageSections(generated, existing), 'utf8');
+  writePreservedUsageMarkdown(usagePath, generated);
   // summary の見出し・usage生成行を更新
   const summarySrc = join(SRC_DIR, existsSync(join(SRC_DIR, `summary-${args.pc}.md`)) ? `summary-${args.pc}.md` : 'summary.md');
   refreshSummaryHeader(summarySrc, usagePath, args.pc);
@@ -933,7 +947,7 @@ function selftest() {
         '- 週間全体: 70%（リセット 2026-12-11 13:00:00 JST）',
       ].join('\n') + '\n';
       const usagePath = join(tmp, 'usage-099.md');
-      writeFileSync(usagePath, usageContent, 'utf8');
+      writePreservedUsageMarkdown(usagePath, usageContent);
 
       // (b) 見出しと usage生成行が置換され、他の行は1バイトも変わらない
       const summaryBody = [

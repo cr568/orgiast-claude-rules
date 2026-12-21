@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { syncOne, validatePinnedParent, appendUsageSections, buildModelUsageSection, insertModelUsageSection, ensureDriveFolder, isGwsForbidden, syncData011Tree, resolveDataRoot, mergePreservedUsageSections } from './gbreports-drive-sync.mjs';
+import { syncOne, validatePinnedParent, appendUsageSections, buildModelUsageSection, insertModelUsageSection, ensureDriveFolder, isGwsForbidden, syncData011Tree, resolveDataRoot, mergePreservedUsageSections, writePreservedUsageMarkdown } from './gbreports-drive-sync.mjs';
 import { createHash } from 'node:crypto';
 
 const parent = process.env.GREPORTS_FOLDER_ID || '1EP6VG3SCbL8ftslzV4079OHhFzpP-OVi';
@@ -612,4 +612,16 @@ test('mergePreservedUsageSections: 既存ファイルが壊れた内容でも th
   const generated = '- 取得時刻: 2026-12-21 12:00:00 JST\n';
   const existing = '壊れた内容\n見出しなし\nただのテキスト\n';
   assert.equal(mergePreservedUsageSections(generated, existing), generated);
+});
+
+test('writePreservedUsageMarkdown: 既存ファイル無しでも生成本文を書き込む', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'gbreports-usage-write-'));
+  try {
+    const usagePath = join(tmp, 'usage-099.md');
+    const generated = '- 取得時刻: 2026-12-21 12:00:00 JST\n';
+    writePreservedUsageMarkdown(usagePath, generated);
+    assert.equal(readFileSync(usagePath, 'utf8'), generated);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
