@@ -6,7 +6,7 @@ import { isEntry } from './is-entry.mjs';
 import { reports, readJson, writeAtomic } from './lib/watch-files.mjs';
 
 const id = '1RbRvchDbqTPNemTAArDcOVbCZNNaBnlTFTrsrjp06wU';
-const tabs = ['必読', '憲法', '業務の目次', '決まり'];
+const tabs = ['必読', '業務の目次', '決めてほしい', '憲法', '枠と残高', '数字', '使い方', '運用ナレッジ', '決まり', 'カイゼン', 'ログイン・アクセスノウハウ'];
 
 // 旧版を退避し、タブまたは最後のメタデータの保存失敗時に復元する。
 function publish(copies, file, meta) {
@@ -61,19 +61,23 @@ export async function main([command, ...args], {
     const [header] = await read(id, "'必読'!A1:B1");
     const version = header?.find(cell => /^版: \S/.test(cell));
     if (!version) throw new Error('必読の版が不明です');
-    if (!values.force && version === meta.version) {
+    const complete = meta.tabs?.length === tabs.length && tabs.every((tab, i) =>
+      meta.tabs[i] === tab && Number.isInteger(meta.rowCounts?.[tab]) && meta.rowCounts[tab] >= 0);
+    if (!values.force && version === meta.version && complete) {
       meta.lastCheckAt = at;
       if (!meta.ok) Object.assign(meta, { ok: true, lastError: null, consecutiveFailures: 0 });
       writeAtomic(file, meta);
     } else {
       const copies = new Map();
+      const rowCounts = {};
       // 後続タブでの認証・上限エラーで前回の写しを部分更新しない。
       for (const tab of tabs) {
         const rows = await read(id, `'${tab}'`);
         if (!Array.isArray(rows) || !rows.every(Array.isArray)) throw new Error(tab + ' の形式が不正');
         copies.set(tabFile(tab), rows);
+        rowCounts[tab] = rows.length;
       }
-      const next = { version, fetchedAt: at, lastCheckAt: at, ok: true, lastError: null, tabs };
+      const next = { version, fetchedAt: at, lastCheckAt: at, ok: true, lastError: null, tabs, rowCounts };
       publish(copies, file, next);
       meta = next;
     }
