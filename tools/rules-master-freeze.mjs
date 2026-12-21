@@ -46,7 +46,7 @@ export function inspectAddedSections(text, headings) {
 
 function defaultGetDiff(base, cwd) {
   return execFileSync('git', ['diff', '--unified=0', `${base}...HEAD`, '--', 'RULES-MASTER.md'], {
-    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
 }
 
