@@ -999,6 +999,12 @@
       "reason": "kim-PC の LINE 共有受信サーバーを監視・再起動する専用タスク"
     },
     {
+      "path": "tools/lib/task-path-guard.mjs",
+      "scope": "fleet",
+      "step": "settings:lane-health-SessionStart",
+      "reason": "scheduled-task.mjs がタスク登録前に一時パスを検査するための依存"
+    },
+    {
       "path": "tools/lib/scheduled-task.mjs",
       "scope": "fleet",
       "step": "settings:lane-health-SessionStart",
