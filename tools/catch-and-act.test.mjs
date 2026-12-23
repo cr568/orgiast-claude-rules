@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { collect, messageKey, keywordClassification, parseClassification, makeClassifier, makeBatchClassifier, schedulePlan, changeSchedule, act, remind, run, save, DEFAULT_WATCH } from './catch-and-act.mjs';
+import { collect, messageKey, keywordClassification, parseClassification, makeClassifier, makeBatchClassifier, schedulePlan, changeSchedule, act, remind, run, save, DEFAULT_WATCH, isNotificationSender } from './catch-and-act.mjs';
 import { createCalendarClient } from './schedule-sync.mjs';
 import { AI_CALENDAR, GAKKAI_CALENDAR } from './lib/calendar-shared.mjs';
 import { createGatewayServer } from './beeper-gateway.mjs';
@@ -366,6 +366,27 @@ test('reply and request create only inbox records; inbox forwarding failures pro
   assert.match(d.calls[0].text, /確認いたします/);
   assert.equal((await act({ ...reply, classification: classification({ kind: 'request' }) }, 'request', d)).status, 'pending'); assert.equal(d.calls[1].kind, 'info');
   await assert.rejects(act(reply, 'error', { ...d, inbox: async () => ({ id: 'saved', forwardError: 'offline' }) }), /delivery failed/);
+});
+
+test('automatic notification replies are completed without creating asks while human mail is unchanged', async t => {
+  const d = setup(t), reply = classification({ kind: 'reply_needed', draft: '確認します。' });
+  assert.equal(isNotificationSender({ sender: 'Google Apps Script <noreply-apps-scripts-notifications@google.com>', subject: 'Summary of failures for Google Apps Script' }), true);
+  assert.equal(isNotificationSender({ automated: true, sender: 'tanaka@example.co.jp', subject: '見積のご相談' }), false);
+  const gas = await act({ message: msg({ automated: true, sender: 'noreply-apps-scripts-notifications@google.com', subject: 'Summary of failures for Google Apps Script' }), classification: reply }, 'gas', d);
+  const github = await act({ message: msg({ sender: 'GitHub <notifications@github.com>', subject: '[repo] CI failed' }), classification: reply }, 'github', d);
+  assert.deepEqual([gas.action, github.action], ['auto_notification_skipped', 'auto_notification_skipped']);
+  assert.deepEqual([gas.reason, github.reason], ['notification-sender-or-subject', 'notification-sender-or-subject']);
+  assert.equal(gas.status, 'done'); assert.equal(github.status, 'done'); assert.equal(d.calls.length, 0);
+  const human = await act({ message: msg({ automated: true, sender: 'tanaka@example.co.jp', subject: '見積のご相談' }), classification: reply }, 'human', d);
+  assert.equal(human.action, 'reply_drafted'); assert.equal(d.calls.length, 1); assert.equal(d.calls[0].kind, 'ask');
+});
+
+test('automatic notification schedule changes are skipped while human schedule changes still ask', async t => {
+  const d = setup(t), schedule = classification({ kind: 'schedule_change', title: 'Summary of failures', date: null });
+  const automated = await act({ message: msg({ sender: 'noreply-apps-scripts-notifications@google.com', subject: 'Summary of failures' }), classification: schedule }, 'auto-schedule', d);
+  assert.equal(automated.action, 'auto_notification_skipped'); assert.equal(automated.status, 'done'); assert.equal(d.calls.length, 0);
+  const human = await act({ message: msg({ sender: 'person@example.net', subject: '日程変更' }), classification: schedule }, 'human-schedule', d);
+  assert.equal(human.action, 'schedule_ask'); assert.equal(human.status, 'pending'); assert.equal(d.calls.length, 1);
 });
 
 test('unknown schedule date asks without requiring a calendar connection', async t => {

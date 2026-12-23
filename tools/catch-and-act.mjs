@@ -15,6 +15,8 @@ import { addItem, readInboxItem } from './kim-inbox.mjs';
 import { findEntry, tokyoToday } from './lahaina-daily-message.mjs';
 import { isEntry } from './is-entry.mjs';
 import { GAKKAI_CALENDAR, isLogisticsPickupText, resolveCalendarTarget, routeCalendar } from './lib/calendar-shared.mjs';
+export { NOTIFICATION_SENDER_PATTERNS, isNotificationSender } from './lib/notification-sender.mjs';
+import { isNotificationSender } from './lib/notification-sender.mjs';
 
 const exec = promisify(execFile), HOUR = 3600000, DAY = 24 * HOUR;
 export const KINDS = ['schedule_change', 'submission', 'reply_needed', 'request', 'none'];
@@ -331,6 +333,13 @@ export async function act(item, key, { home, root, watch, now, calendar, getCale
     return record.id;
   };
   if (c.kind === 'none') return { status: 'done', action: 'none' };
+  const watched = (watch.events || []).some(w => w.sender === m.sender && Date.parse(w.expires) > now);
+  const lahainaPhoto = c.kind === 'submission' && m.chat === '株式会社ラハイナ' && (m.attachments || []).some(isPhoto);
+  if (isNotificationSender(m) && !watched && !lahainaPhoto) {
+    const reason = 'notification-sender-or-subject';
+    console.log(`[catch-and-act] auto_notification_skipped key=${hash(key).slice(0, 12)} reason=${reason}`);
+    return { status: 'done', action: 'auto_notification_skipped', reason };
+  }
   if (c.kind === 'schedule_change') {
     const result = schedulePlan(m, c, watch, now)
       ? await changeSchedule(m, c, { watch, now, calendar: await getCalendar(), getCalendar, key, beforeChange: (event, proposed) => {
