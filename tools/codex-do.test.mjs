@@ -2617,11 +2617,17 @@ test('probeChatGptAuth: WSL 側の distro 一覧・cat が失敗したら null(�
   }), null, 'auth.json の cat が失敗');
 });
 
+const expectedDisableArgs = [
+  'browser_use', 'browser_use_external', 'browser_use_full_cdp_access',
+  'computer_use', 'image_generation', 'in_app_browser', 'in_app_dictation',
+  'in_app_voice', 'sleep_tool', 'view_image',
+].flatMap(feature => ['--disable', feature]);
+
 test('buildCodexExecArgs: model, effort, sandbox and stdin without spaces', () => {
   const args = buildCodexExecArgs({ slug: ASTRA, effort: 'high' });
-  assert.deepEqual(args, ['exec', '-m', ASTRA, '-c', 'model_reasoning_effort="high"', '-c', 'plugins={"makeloop@makeloop"={enabled=false}}', '-s', 'workspace-write', '-']);
+  assert.deepEqual(args, ['exec', '-m', ASTRA, '-c', 'model_reasoning_effort="high"', '-c', 'plugins={"makeloop@makeloop"={enabled=false}}', ...expectedDisableArgs, '-s', 'workspace-write', '-']);
   assert.ok(args.every((arg) => !/\s/.test(arg)));
-  assert.deepEqual(buildCodexExecArgs({ slug: SOL, review: true }), ['exec', '-m', SOL, '-c', 'plugins={"makeloop@makeloop"={enabled=false}}', '-s', 'read-only', '-']);
+  assert.deepEqual(buildCodexExecArgs({ slug: SOL, review: true }), ['exec', '-m', SOL, '-c', 'plugins={"makeloop@makeloop"={enabled=false}}', ...expectedDisableArgs, '-s', 'read-only', '-']);
 });
 
 // Fixtures may live below the checkout (custom TMPDIR); their parent repo is not part of this test.
@@ -2675,7 +2681,7 @@ test('wslCodexArgs: 非リポジトリだけ stdin マーカー直前に skip �
   const cwd = '/work/task';
   const codexArgs = buildCodexExecArgs({ slug: SOL });
   assert.deepEqual(wslCodexArgs({ distro: 'Ubuntu', cwd, codexArgs, inGitRepo: false }),
-    ['-d', 'Ubuntu', '--cd', cwd, '--', 'codex', 'exec', '-m', SOL, '-c', 'plugins={"makeloop@makeloop"={enabled=false}}', '-s', 'workspace-write', '--skip-git-repo-check', '-']);
+    ['-d', 'Ubuntu', '--cd', cwd, '--', 'codex', 'exec', '-m', SOL, '-c', 'plugins={"makeloop@makeloop"={enabled=false}}', ...expectedDisableArgs, '-s', 'workspace-write', '--skip-git-repo-check', '-']);
   assert.deepEqual(wslCodexArgs({ distro: 'Ubuntu', cwd, codexArgs, inGitRepo: true }),
     ['-d', 'Ubuntu', '--cd', cwd, '--', 'codex', ...codexArgs]);
 });
