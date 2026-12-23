@@ -83,6 +83,34 @@
     "implement": {
       "lane": "codex"
     },
+    "booth_planning": {
+      "lane": "llm-ask",
+      "provider": "deepseek",
+      "model": "deepseek/deepseek-v4-flash",
+      "fallback": { "provider": "openrouter", "model": "openai/gpt-oss-120b" },
+      "_note": "X-0178 ブース企画（企画エージェント）。単純テキストは安価モデルへ"
+    },
+    "booth_design_verify": {
+      "lane": "llm-ask",
+      "provider": "deepseek",
+      "model": "deepseek/deepseek-v4-flash",
+      "fallback": { "provider": "openrouter", "model": "openai/gpt-oss-120b" },
+      "_note": "X-0178 デザイン検証。複雑な検証はfallbackの高性能モデルへ"
+    },
+    "booth_estimate": {
+      "lane": "llm-ask",
+      "provider": "gemini",
+      "model": "gemini-3.6-flash",
+      "fallback": { "provider": "openrouter", "model": "openai/gpt-oss-120b" },
+      "_note": "X-0178 見積エージェント。数値処理にはGemini"
+    },
+    "booth_proposal": {
+      "lane": "llm-ask",
+      "provider": "gemini",
+      "model": "gemini-3.6-flash",
+      "fallback": { "provider": "openrouter", "model": "openai/gpt-oss-120b" },
+      "_note": "X-0178 最終提案統合。高品質な提案にはGeminiへ"
+    },
     "general": {
       "lane": "llm-ask",
       "provider": "deepseek",
