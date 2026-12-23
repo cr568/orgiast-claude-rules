@@ -1067,6 +1067,7 @@ test('--send は compose トークンで threads.get を呼ばず、readonly ト
 test('--from 指定時は From ヘッダがエイリアス・DWD sub は --user のまま（dry-run）', async () => {
   const result = await cli(['--to', 'customer@example.com', '--subject', 'test', '--body', 'test', '--from', 'keiri2@orgiast.jp', '--dry-run', '--json']);
   assert.equal(result.code, 0);
+  assert.equal(result.calls + result.tokens, 0);
   const report = JSON.parse(result.output[0]);
   assert.equal(report.user, DEFAULT_USER);
   assert.equal(report.from, 'keiri2@orgiast.jp');
@@ -1076,15 +1077,18 @@ test('--from 指定時は From ヘッダがエイリアス・DWD sub は --user 
 test('--from 未指定時は従来どおり JSON に from を追加しない（回帰）', async () => {
   const result = await cli([...args, '--dry-run', '--json']);
   assert.equal(result.code, 0);
+  assert.equal(result.calls + result.tokens, 0);
   const report = JSON.parse(result.output[0]);
   assert.equal(report.user, DEFAULT_USER);
   assert.equal(Object.hasOwn(report, 'from'), false);
+  assert.ok(report.headers.includes(`From: ${DEFAULT_USER}`));
 });
 
-test('--from の社外ドメインは configError で無通信', async () => {
+test('--from の社外ドメイン・複数アドレスは configError で無通信', async () => {
   for (const fromValue of ['a@gmail.com', 'a@example.com', 'keiri2@orgiast.jp,other@orgiast.jp']) {
     const result = await cli(['--to', 'customer@example.com', '--subject', 'test', '--body', 'test', '--from', fromValue, '--dry-run', '--json']);
     assert.equal(result.code, 2);
+    assert.equal(JSON.parse(result.output[0]).errorKind, 'configuration_error');
     assert.equal(result.calls + result.tokens, 0);
   }
 });
