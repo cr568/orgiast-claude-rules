@@ -489,7 +489,6 @@ test('Windows 側 auth.json が最後の auth 失敗より後に更新されて�
 test('失敗より古い / トークン無し / 壊れた JSON / ファイル無し は従来どおり high で出る', () => {
   const failure = { t: '2026-09-09T10:00:00Z', provider: 'codex', out: 0, status: 1, stderrTail: '401 Unauthorized: Missing bearer or basic authentication in header' };
   for (const [name, contents, mtime] of [
-    ['古い', '{"tokens":{"id_token":"x"}}', '2026-09-09T09:00:00Z'],
     ['トークン無し', '{"tokens":{}}', '2026-09-09T11:00:00Z'],
     ['壊れた JSON', '{', '2026-09-09T11:00:00Z'],
     ['ファイル無し', null, null],
@@ -505,6 +504,17 @@ test('失敗より古い / トークン無し / 壊れた JSON / ファイル無
     const finding = collectFindings({ home: dir, now: NOW }).find((item) => item.id === 'codex_auth_failed');
     assert.equal(finding?.severity, 'high', name);
   }
+});
+
+test('Windows に valid token があれば mtime が失敗より古くても codex_auth_failed を出さない', () => {
+  const failure = { t: '2026-09-09T10:00:00Z', provider: 'codex', out: 0, status: 1, stderrTail: '401 Unauthorized: Missing bearer or basic authentication in header' };
+  const dir = home();
+  write(dir, 'executor-usage.jsonl', row(failure));
+  fs.mkdirSync(path.join(dir, '.codex'));
+  const authFile = path.join(dir, '.codex', 'auth.json');
+  fs.writeFileSync(authFile, '{"tokens":{"id_token":"x"}}');
+  fs.utimesSync(authFile, new Date('2026-09-09T09:00:00Z'), new Date('2026-09-09T09:00:00Z'));
+  assert.equal(collectFindings({ home: dir, now: NOW }).some((item) => item.id === 'codex_auth_failed'), false);
 });
 
 test('codex_auth_failed の fixTask は WSL 無し PC ではコピー不要で人の codex login だけが手段と案内する', () => {
@@ -536,7 +546,7 @@ test('authRestoredAfter は有効な t が無ければ false、statImpl 注入�
   assert.equal(authRestoredAfter('unused', [{ t: '2026-09-09T10:00:00Z' }], {
     statImpl: () => ({ mtimeMs: Date.parse('2026-09-09T09:00:00Z') }),
     readFile: () => '{"tokens":{"id_token":"x"}}',
-  }), false);
+  }), true);
 });
 
 test('authRestoredAfter は Windows auth.json が古くても WSL に新しい auth があれば true を返す', () => {
@@ -558,7 +568,7 @@ test('authRestoredAfter は Windows auth.json が古くても WSL に新しい a
   assert.equal(spawnCalls.length, 2);
   assert.equal(spawnCalls[0].args[0], '-l');
   assert.equal(spawnCalls[1].args[0], '-d');
-  // WSL mtime older than failure → false
+  // WSL mtime older than failure → Windows stale token fallback
   spawnCalls = [];
   assert.equal(authRestoredAfter('unused', [{ t: failureTime }], {
     statImpl: () => ({ mtimeMs: oldMtime }),
@@ -569,21 +579,135 @@ test('authRestoredAfter は Windows auth.json が古くても WSL に新しい a
       return { status: 0, stdout: `${Math.floor(Date.parse('2026-09-09T00:00:00Z') / 1000)}\n${JSON.stringify({ tokens: { id_token: 'old-wsl-token' } })}` };
     },
     checkWsl: true,
-  }), false);
-  // No WSL distro → false
+  }), true);
+  // No WSL distro → Windows stale token fallback
   assert.equal(authRestoredAfter('unused', [{ t: failureTime }], {
     statImpl: () => ({ mtimeMs: oldMtime }),
     readFile: () => '{"tokens":{"id_token":"old-token"}}',
     spawnImpl: () => ({ status: 0, stdout: '' }),
     checkWsl: true,
-  }), false);
-  // WSL cat fails → false
+  }), true);
+  // WSL cat fails → Windows stale token fallback
   assert.equal(authRestoredAfter('unused', [{ t: failureTime }], {
     statImpl: () => ({ mtimeMs: oldMtime }),
     readFile: () => '{"tokens":{"id_token":"old-token"}}',
     spawnImpl: (cmd, args) => args[0] === '-l' ? { status: 0, stdout: 'Ubuntu\r\n' } : { status: 1 },
     checkWsl: true,
+  }), true);
+});
+
+test('authRestoredAfter は Windows に auth.json が無くても WSL に新しい auth があれば true を返す', () => {
+  const failureTime = '2026-12-21T12:00:00Z';
+  const recentSec = Math.floor(Date.parse('2026-12-22T01:45:00Z') / 1000);
+  // statImpl と readFile が ENOENT 相当の throw をする＝Windows に auth.json が無い
+  const noWindowsAuth = () => { throw new Error('ENOENT'); };
+  let spawnCalls = [];
+  const spawnImpl = (cmd, args) => {
+    spawnCalls.push({ cmd, args });
+    if (args[0] === '-l') return { status: 0, stdout: 'Ubuntu\r\n' };
+    return { status: 0, stdout: `${recentSec}\n${JSON.stringify({ tokens: { id_token: 'valid-wsl-token' } })}` };
+  };
+  assert.equal(authRestoredAfter('unused', [{ t: failureTime }], {
+    statImpl: noWindowsAuth,
+    readFile: noWindowsAuth,
+    spawnImpl,
+    checkWsl: true,
+  }), true);
+  assert.equal(spawnCalls.length, 2);
+  // WSL に新しい auth が無い場合（古い mtime）でも valid token があれば WSL stale token fallback で true
+  const oldSec = Math.floor(Date.parse('2026-12-20T00:00:00Z') / 1000);
+  assert.equal(authRestoredAfter('unused', [{ t: failureTime }], {
+    statImpl: noWindowsAuth,
+    readFile: noWindowsAuth,
+    spawnImpl: (cmd, args) => {
+      if (args[0] === '-l') return { status: 0, stdout: 'Ubuntu\r\n' };
+      return { status: 0, stdout: `${oldSec}\n${JSON.stringify({ tokens: { id_token: 'old-wsl-token' } })}` };
+    },
+    checkWsl: true,
+  }), true);
+  // WSL も無い場合 → false
+  assert.equal(authRestoredAfter('unused', [{ t: failureTime }], {
+    statImpl: noWindowsAuth,
+    readFile: noWindowsAuth,
+    spawnImpl: () => ({ status: 0, stdout: '' }),
+    checkWsl: true,
   }), false);
+});
+
+test('authRestoredAfter は Windows に auth.json が無く WSL にも無ければ false', () => {
+  const noWindowsAuth = () => { throw new Error('ENOENT'); };
+  assert.equal(authRestoredAfter('unused', [{ t: '2026-12-21T12:00:00Z' }], {
+    statImpl: noWindowsAuth,
+    readFile: noWindowsAuth,
+    spawnImpl: (cmd, args) => args[0] === '-l' ? { status: 0, stdout: 'Ubuntu\r\n' } : { status: 1 },
+    checkWsl: true,
+  }), false);
+});
+
+test('Windows auth.json が古くても valid token があれば checkWsl=false で authRestoredAfter は true（WSL 無し PC でも検出）', () => {
+  const oldMtime = Date.parse('2026-09-10T00:00:00Z');
+  assert.equal(authRestoredAfter('unused', [{ t: '2026-11-21T12:00:00Z' }], {
+    statImpl: () => ({ mtimeMs: oldMtime }),
+    readFile: () => '{"tokens":{"id_token":"valid-token"}}',
+    checkWsl: false,
+  }), true);
+  // access_token のみでも同様
+  assert.equal(authRestoredAfter('unused', [{ t: '2026-11-21T12:00:00Z' }], {
+    statImpl: () => ({ mtimeMs: oldMtime }),
+    readFile: () => '{"tokens":{"access_token":"valid-token"}}',
+    checkWsl: false,
+  }), true);
+  // BOM 付きでも同様
+  assert.equal(authRestoredAfter('unused', [{ t: '2026-11-21T12:00:00Z' }], {
+    statImpl: () => ({ mtimeMs: oldMtime }),
+    readFile: () => '﻿{"tokens":{"id_token":"valid-token"}}',
+    checkWsl: false,
+  }), true);
+});
+
+test('Windows auth.json が古く valid token があっても WSL チェックが有効なら WSL を先に確認する', () => {
+  const oldMtime = Date.parse('2026-09-10T00:00:00Z');
+  const failureTime = '2026-11-21T12:00:00Z';
+  // WSL stat が失敗 → Windows の token で true
+  assert.equal(authRestoredAfter('unused', [{ t: failureTime }], {
+    statImpl: () => ({ mtimeMs: oldMtime }),
+    readFile: () => '{"tokens":{"id_token":"valid-token"}}',
+    spawnImpl: (cmd, args) => args[0] === '-l' ? { status: 0, stdout: 'Ubuntu\r\n' } : { status: 1 },
+    checkWsl: true,
+  }), true);
+  // WSL に新しい auth → WSL 優先
+  const recentSec = Math.floor(Date.parse('2026-11-22T01:45:00Z') / 1000);
+  assert.equal(authRestoredAfter('unused', [{ t: failureTime }], {
+    statImpl: () => ({ mtimeMs: oldMtime }),
+    readFile: () => '{"tokens":{"id_token":"old-token"}}',
+    spawnImpl: (cmd, args) => args[0] === '-l' ? { status: 0, stdout: 'Ubuntu\r\n' } : { status: 0, stdout: `${recentSec}\n${JSON.stringify({ tokens: { id_token: 'wsl-token' } })}` },
+    checkWsl: true,
+  }), true);
+});
+
+test('Windows auth.json が古く token が空なら authRestoredAfter は false', () => {
+  const oldMtime = Date.parse('2026-09-10T00:00:00Z');
+  for (const content of ['{}', '{"tokens":{}}', '{"tokens":{"id_token":"","access_token":""}}', '{"tokens":{"refresh_token":"x"}}']) {
+    assert.equal(authRestoredAfter('unused', [{ t: '2026-11-21T12:00:00Z' }], {
+      statImpl: () => ({ mtimeMs: oldMtime }),
+      readFile: () => content,
+      checkWsl: false,
+    }), false, content);
+  }
+});
+
+test('Windows auth.json が古くても valid token があれば codex_auth_failed を出さない（collectFindings 統合）', () => {
+  const dir = home();
+  write(dir, 'executor-usage.jsonl',
+    row({ t: '2026-09-09T10:00:00Z', provider: 'codex', out: 0, status: 1, stderrTail: '401 Unauthorized: Missing bearer or basic authentication in header' })
+    + row({ t: '2026-09-09T10:01:00Z', provider: 'codex', out: 0, status: 1, stderrTail: 'Failed to refresh token' }));
+  // Windows auth.json が古い mtime だが valid token を持つ → authRestoredAfter が true を返す
+  const authFile = path.join(dir, '.codex', 'auth.json');
+  fs.mkdirSync(path.dirname(authFile), { recursive: true });
+  fs.writeFileSync(authFile, '{"tokens":{"id_token":"still-valid-token"}}');
+  fs.utimesSync(authFile, new Date('2026-09-08T00:00:00Z'), new Date('2026-09-08T00:00:00Z'));
+  const findings = collectFindings({ home: dir, now: NOW, codexUsedPercent: null });
+  assert.ok(!findings.some((item) => item.id === 'codex_auth_failed'), `unexpected codex_auth_failed in ${JSON.stringify(findings.map(f => f.id))}`);
 });
 
 test('認証失敗と本物の出力ゼロが混在しても codex_empty_output は本物だけを数える', () => {
