@@ -339,12 +339,17 @@ export function isTimeout(error) {
   return !!error && (error.code === 'DEADLINE_TIMEOUT' || error.name === 'TimeoutError' ||
     error.name === 'AbortError' || error.killed || isTimeout(error.cause));
 }
+function appendRunLog(filename, event, name, stderr) {
+  try { fs.appendFileSync(filename, `${new Date().toISOString()} ${event} ${name}\n`); }
+  catch (e) { stderr(`deadline-watch: log write failed (${e.code || e.message})`); }
+}
+
 export function watchRuntime(home, { stderr = console.error, totalMs = 45 * 60_000, httpMs = 60_000, inboxMs = 120_000, lockMs = 300_000, logging = true, filename: suppliedFilename } = {}) {
   const filename = suppliedFilename || dataPath(home, `run-${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}.log`);
   if (logging) fs.mkdirSync(path.dirname(filename), { recursive: true });
   const context = new AsyncLocalStorage();
   const global = new AbortController();
-  const log = (event, name) => logging && fs.appendFileSync(filename, `${new Date().toISOString()} ${event} ${name}\n`);
+  const log = (event, name) => logging && appendRunLog(filename, event, name, stderr);
   const fail = (name, error) => { const message = `${name}: ${error.message}`; log('WARN', message); stderr(`deadline-watch: ${message}`); };
   let active = 'startup';
   const timeout = name => Object.assign(new Error(`${name} timeout`), { code: 'DEADLINE_TIMEOUT' });
@@ -619,7 +624,7 @@ export async function supervise(argv, { home = defaultHome(), timeoutMs = 45 * 6
       timedOut = true;
       const message = 'overall watchdog timeout (45min); see last START in run log';
       stderr(`deadline-watch: ${message}`);
-      fs.appendFileSync(filename, `${new Date().toISOString()} WARN ${message}\n`);
+      appendRunLog(filename, 'WARN', message, stderr);
       child.kill('SIGKILL');
       resolve(2);
     }, timeoutMs);
