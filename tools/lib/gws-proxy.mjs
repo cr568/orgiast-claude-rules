@@ -88,6 +88,9 @@ export async function gwsFetch(url, options = {}, dependencies = {}) {
   if (![GWS_MARKER,GWS_KIM_MARKER,GWS_CR_MARKER,GWS_SA_SELF_MARKER].includes(marker)) return (dependencies.fetchImpl || globalThis.fetch)(url, options);
   const route = googleRoute(url, marker), method = options.method || 'GET';
   const extra = marker === GWS_SA_SELF_MARKER ? { principal: 'sa-self' } : {};
+  // Pass Range header as query parameter for chunked reads through proxy
+  const rangeHeader = method === 'GET' ? headers.get('range') : null;
+  if (rangeHeader) extra.range = rangeHeader;
   const request = dependencies.request || channelRequest;
   const result = await request('gws', { ...dependencies, signal: options.signal,
     ...(method === 'GET' ? { query: { ...route, ...extra } } : { body: { ...route, ...extra, method,
