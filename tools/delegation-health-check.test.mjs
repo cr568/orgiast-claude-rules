@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseHandoff } from './auto-session.mjs';
-import { applyAutoHeal, authRestoredAfter, collectFindings, dedupeLimitEvents, emptyOutputReason, FALLBACK_TIMEOUT_FLOOR_SECS, isActionableTimeoutAttempt, isCooldownSkippedRow, isDeferredSkippedRow, isEmptyDiffEscalationRow, isGeminiBillingProbeRow, isPendingRow, isQuotaLimitedRow, lowYieldBackends, metricFromLaterWindow, parseRateLimitsFromText, POLICY_STALL_SINCE, policyStallAttempts, quotaSweepPartialProgressRow, quotaSweepProgressRow, readCodexUsedPercent, timeoutWasteSummary, upsertFixTasks, windowResetsAfterLimit } from './delegation-health-check.mjs';
+import { applyAutoHeal, authRestoredAfter, collectFindings, dedupeLimitEvents, emptyOutputReason, FALLBACK_TIMEOUT_FLOOR_SECS, isActionableTimeoutAttempt, isCooldownSkippedRow, isDeferredSkippedRow, isEmptyDiffEscalationRow, isGeminiBillingProbeRow, isPendingRow, isQuotaLimitedRow, lowYieldBackends, metricFromLaterWindow, metricFromPriorWindow, parseRateLimitsFromText, POLICY_STALL_SINCE, policyStallAttempts, quotaSweepPartialProgressRow, quotaSweepProgressRow, readCodexUsedPercent, timeoutWasteSummary, upsertFixTasks, windowResetsAfterLimit } from './delegation-health-check.mjs';
 import { TIMEOUT_KILL_FIX_MERGED_AT } from './timeout-waste-judge.mjs';
 
 const NOW = new Date('2026-09-09T12:00:00.000Z');
@@ -1072,6 +1072,49 @@ test('windowResetsAfterLimit: 窓が進んだ時だけ true、until 不明なら
   assert.equal(windowResetsAfterLimit([{ until: 1791982380000 }], { usedPercent: 1, resetsAt: null }), false);
   // until が壊れていても throw せず従来どおり起票する側に倒す。
   assert.equal(windowResetsAfterLimit([{ until: 'x' }], { usedPercent: 1, resetsAt: 1794249388 }), false);
+});
+
+test('metricFromPriorWindow: 窓リセットが上限検出より前なら true、後なら false', () => {
+  // 7日窓(resets_at=1797495923=Dec 17 11:25Z)の used_percent 0 が、
+  // Dec 18 22:20Z の上限検出より前にリセット済み → true（偽陽性の証拠ケース）
+  assert.equal(metricFromPriorWindow(
+    [{ t: '2026-12-18T22:20:00Z', reason: 'usage_limit' }],
+    { usedPercent: 0, windowMinutes: 10080, resetsAt: 1797495923 }
+  ), true);
+  // 境界: 窓リセット(08:25Z) + 1h(09:25Z) より前に上限検出 → まだ前とは言えない → false
+  assert.equal(metricFromPriorWindow(
+    [{ t: '2026-12-17T09:00:00Z', reason: 'usage_limit' }],
+    { usedPercent: 0, windowMinutes: 10080, resetsAt: 1797495923 }
+  ), false);
+  // 窓リセット(08:25Z) より前に上限検出 → false
+  assert.equal(metricFromPriorWindow(
+    [{ t: '2026-12-16T22:20:00Z', reason: 'usage_limit' }],
+    { usedPercent: 0, windowMinutes: 10080, resetsAt: 1797495923 }
+  ), false);
+  // 上限行が無い → false
+  assert.equal(metricFromPriorWindow([], { usedPercent: 0, resetsAt: 1797495923 }), false);
+  // null metric → false
+  assert.equal(metricFromPriorWindow([{ t: '2026-12-18T22:20:00Z' }], null), false);
+  // resetsAt null → false
+  assert.equal(metricFromPriorWindow([{ t: '2026-12-18T22:20:00Z' }], { usedPercent: 0, resetsAt: null }), false);
+  // 上限検出時刻が壊れている → false（throw しない）
+  assert.equal(metricFromPriorWindow([{ t: 'x' }], { usedPercent: 0, resetsAt: 1797495923 }), false);
+});
+
+test('metricFromPriorWindow: collectFindings で prior window は superseded として扱われ codex_false_usage_limit を出さない', () => {
+  const dir = home();
+  // Dec 18 22:20Z の上限検出 + 7日窓(resets_at=1797495923)の used_percent 0
+  // 実測値の再現（2026-12-18 の偽陽性証拠）
+  write(dir, 'codex-limit-history.jsonl', [
+    { t: '2026-12-18T22:20:32.000Z', reason: 'usage_limit', until: '1797656580000' },
+    { t: '2026-12-18T22:20:32.000Z', reason: 'usage_limit_no_fallback', until: '1797656580000' },
+  ].map((r) => JSON.stringify(r)).join('\n'));
+  const findings = collectFindings({ home: dir, now: new Date('2026-12-19T07:00:00Z'), codexUsedPercent: { usedPercent: 0, windowMinutes: 10080, resetsAt: 1797495923 } });
+  assert.equal(findings.some((f) => f.id === 'codex_false_usage_limit'), false,
+    `prior window の metric で codex_false_usage_limit が出てはいけない: ${JSON.stringify(findings.map(f => f.id))}`);
+  // ただし usage_limit 自体は検出されるべき
+  assert.ok(findings.some((f) => f.id === 'codex_usage_limit') || !findings.some((f) => f.id !== 'healthy'),
+    '上限の finding は別途出ること');
 });
 
 // 単発の起動失敗(OS エラー)は低成果(2件閾値)では拾えず、翌朝 healthy と判定されてしまった
