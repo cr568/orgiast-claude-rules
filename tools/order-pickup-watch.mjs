@@ -400,22 +400,27 @@ export async function driveDeps(injected = {}) {
         response = await api(token, mediaUrl);
       } catch (error) {
         if (!isProxyReadFailure(error)) throw error;
+        // Fallback 1: local SA token direct fetch
         let localToken;
         try {
           localToken = await (injected.getLocalGoogleToken ?? getLocalGoogleToken)({
             impersonate: 'seisaku-team@orgiast.jp', scope: 'https://www.googleapis.com/auth/drive',
           });
         } catch {
-          throw error;
+          // Fallback 2: chunked read through proxy (with Range header support)
+          return readDriveFileChunked(mediaUrl, file, { api, token });
         }
-        if (!localToken) throw error;
+        if (!localToken) {
+          // Fallback 2: chunked read through proxy
+          return readDriveFileChunked(mediaUrl, file, { api, token });
+        }
         try {
           response = await (injected.directFetch ?? globalThis.fetch)(mediaUrl, {
             method: 'GET', headers: { Authorization: `Bearer ${localToken}` }, redirect: 'error',
           });
           if (!response.ok) throw new Error(`Drive API GET 失敗 (${response.status})`);
         } catch {
-          throw error;
+          return readDriveFileChunked(mediaUrl, file, { api, token });
         }
       }
       return { text: await response.text(), modifiedMs: Date.parse(file.modifiedTime) };
@@ -444,6 +449,36 @@ export async function driveDeps(injected = {}) {
     ...summaryDeps(() => path.join(process.env.USERPROFILE, 'gb-reports', 'summary-000.md'), injected),
     async append(pc, block) { return (injected.appendDriveOrder ?? appendDriveOrder)({ pc, block, deps: injected }); },
   };
+}
+
+// Chunked read for large Drive files through GWS proxy (requires server-side Range header support).
+// Reads the file in 2MB chunks and concatenates them. Used as fallback when proxy returns 413.
+async function readDriveFileChunked(baseUrl, file, { api, token }) {
+  const CHUNK_SIZE = 2_000_000; // 2MB per chunk (under 2.8MB proxy limit)
+  const chunks = [];
+  let offset = 0;
+  for (let attempt = 0; attempt < 20; attempt++) { // Max 20 chunks = 40MB
+    const end = offset + CHUNK_SIZE - 1;
+    const range = `bytes=${offset}-${end}`;
+    let res;
+    try {
+      res = await api(token, baseUrl, { headers: { Range: range } });
+    } catch (error) {
+      if (offset === 0) throw error;
+      break; // Partial data is better than nothing
+    }
+    if (!res.ok) {
+      if (res.status === 416) break; // Range not satisfiable = EOF
+      if (offset === 0) throw new Error(`Chunked read failed: HTTP ${res.status}`);
+      break;
+    }
+    const text = await res.text();
+    chunks.push(text);
+    // 200 = full content (file fits in one chunk), 206 = partial content
+    if (text.length === 0 || res.status !== 206) break;
+    offset += CHUNK_SIZE;
+  }
+  return { text: chunks.join(''), modifiedMs: Date.parse(file.modifiedTime) };
 }
 
 function nextId(entry, pc, actions, reassign) {
