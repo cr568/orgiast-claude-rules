@@ -385,10 +385,13 @@ for (const sourceKey of ['messageId', 'threadId']) {
         inboxBatch: async operations => { notices.push(...operations); return operations.map(op => ({ ...op, ok: true })); }, heartbeat: async info => heartbeats.push(info), stdout: text => output.push(text),
       });
       const result = JSON.parse(output[0]);
-      assert.equal(code, status === 404 ? 0 : 1);
-      assert.equal(heartbeats[0].ok, status === 404);
-      assert.deepEqual(result.warnings, status === 404 ? [{ id: row.id, phase: 'auto-close', warning: '元メールが見つからない(404)' }] : []);
-      assert.equal(result.errors.length, status === 404 ? 0 : 1);
+      const shouldGrace = status === 404 || status === 403 || status === 429;
+      assert.equal(code, shouldGrace ? 0 : 1);
+      assert.equal(heartbeats[0].ok, shouldGrace);
+      if (status === 404) assert.deepEqual(result.warnings, [{ id: row.id, phase: 'auto-close', warning: '元メールが見つからない(404)' }]);
+      else if (status === 403 || status === 429) assert.deepEqual(result.warnings, [{ id: row.id, phase: 'auto-close', warning: 'Gmail API 割当超過' }]);
+      else assert.deepEqual(result.warnings, []);
+      assert.equal(result.errors.length, shouldGrace ? 0 : 1);
       assert.equal(row.status, '未着手');
       assert.equal(result.decisions[0].status, '未着手');
       assert.equal(notices.length, 1);

@@ -179,7 +179,7 @@ export function queueSheetWrite(pending, row, changes) {
 export function sourceMetadata(row) {
   try { return JSON.parse(String(row.notes || '{}').split('\n')[0]); } catch { return {}; }
 }
-export async function hasSentReply(row, request, onGmail404, mailboxes = []) {
+export async function hasSentReply(row, request, onGmail404, mailboxes = [], onGmailQuota) {
   if (row.kind !== '回答・返信' || !/^gmail$/i.test(row.source)) return false;
   const meta = sourceMetadata(row);
   if (!meta.mailbox || !Number.isFinite(Date.parse(row.detectedAt))) return false;
@@ -191,6 +191,10 @@ export async function hasSentReply(row, request, onGmail404, mailboxes = []) {
     } catch (e) {
       if (e.status === 404 || String(e.message || '').includes('notFound') || String(e.message || '').includes('HTTP 404')) {
         if (onGmail404) onGmail404();
+        return false;
+      }
+      if (e.status === 403 || e.status === 429 || /quota|rate.limit|too many/i.test(String(e.message || ''))) {
+        if (onGmailQuota) onGmailQuota(e);
         return false;
       }
       throw e;
@@ -215,6 +219,10 @@ export async function hasSentReply(row, request, onGmail404, mailboxes = []) {
   } catch (e) {
     if (e.status === 404 || String(e.message || '').includes('notFound') || String(e.message || '').includes('HTTP 404')) {
       if (onGmail404) onGmail404();
+      return false;
+    }
+    if (e.status === 403 || e.status === 429 || /quota|rate.limit|too many/i.test(String(e.message || ''))) {
+      if (onGmailQuota) onGmailQuota(e);
       return false;
     }
     throw e;
@@ -471,7 +479,7 @@ export async function runWatch({ home, config, ledger, sheets, request, today, d
       if (!dryRun && !row.readOnly) queueSheetWrite(pendingSheet, row, { remainingDays: evaluate(row, today, config).remainingDays ?? '' });
       if (closed(row) || row.readOnly) continue;
       if (row.kind === '支払' && row.completedAt) { complete(row); continue; }
-      const checked = await attempt(row.id, 'auto-close', () => hasSentReply(row, request, () => warnings.push({ id: row.id, phase: 'auto-close', warning: '元メールが見つからない(404)' }), config.mailboxes));
+      const checked = await attempt(row.id, 'auto-close', () => hasSentReply(row, request, () => warnings.push({ id: row.id, phase: 'auto-close', warning: '元メールが見つからない(404)' }), config.mailboxes, () => warnings.push({ id: row.id, phase: 'auto-close', warning: 'Gmail API 割当超過' })));
       if (checked.value) { complete(row); continue; }
       const due = effectiveDue(row);
       if (dryRun || !due || due >= today || row.status === '候補') continue;
