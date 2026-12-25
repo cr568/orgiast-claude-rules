@@ -3003,6 +3003,12 @@
       "scope": "fleet",
       "step": "settings:setup-converge",
       "reason": "送信の承認の門の説明文書"
+    },
+    {
+      "path": "tools/register-booth-pipeline-check.ps1",
+      "scope": "kim-only",
+      "step": null,
+      "reason": "018 の営業パイプライン点検タスク登録。登録は kim の承認後に 018 でのみ実行"
     }
   ]
 }
