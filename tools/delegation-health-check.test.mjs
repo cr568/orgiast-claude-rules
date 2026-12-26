@@ -1472,6 +1472,18 @@ test('emptyOutputReason は台帳の文字列 status を no_output に潰さな�
   assert.equal(emptyOutputReason({ status: 'queued' }), 'queued');
 });
 
+test('status:ok out:0 のプローブ行は codex_empty_output を出さない', () => {
+  // 実測 2026-12-25: discord-autoreply のプローブ7件が status:"ok" out:0 で毎晩起票された。
+  // API 呼出は成功しているため codex_empty_output の対象ではない。
+  const dir = home();
+  write(dir, 'executor-usage.jsonl', [0, 1, 2, 3, 4, 5, 6].map((i) => row({
+    t: `2026-12-25T0${1 + Math.floor(i / 2)}:0${(i % 2) * 30 + 5}:00.000Z`, provider: 'codex',
+    out: 0, in: 0, status: 'ok', secs: 8 + i, caller: 'discord-autoreply',
+  })).join(''));
+  const findings = collectFindings({ home: dir, now: new Date('2026-12-26T00:00:00.000Z'), codexUsedPercent: null });
+  assert.ok(!findings.some((f) => f.id === 'codex_empty_output'), JSON.stringify(findings.map(f => f.id)));
+});
+
 test('cooldown 行を分母から外し、上限到達の glm を high の未修理全滅にしない', () => {
   const dir = home();
   write(dir, 'executor-usage.jsonl', GLM_REAL_ROWS.map(row).join(''));
