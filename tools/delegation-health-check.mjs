@@ -38,7 +38,15 @@ export function windowResetsAfterLimit(limitRows, metric) {
   const untils = limitRows.map((row) => Number(row.until)).filter((until) => Number.isFinite(until));
   // until を持つ行が無い(旧形式・不明)ときは判定しない＝従来どおり起票する側に倒す。
   if (!untils.length) return false;
-  return metric.resetsAt * 1000 > Math.max(...untils) + HOUR;
+  const maxUntil = Math.max(...untils);
+  const resetsAtMs = metric.resetsAt * 1000;
+  // 再開時刻(resetsAt)が上限の until から1時間以上後なら、別の窓へ進んでいる。
+  if (resetsAtMs > maxUntil + HOUR) return true;
+  // 再開時刻が until とほぼ同じ（5分以内）なら、until は窓の境界であり、
+  // 上限は前の窓で実在した＝現在の低い使用率は新しい窓のもの。
+  // 2026-12-25 実測: resetsAt(1798323112) = until(1798323060) + 52秒、used_percent 9。
+  if (Math.abs(resetsAtMs - maxUntil) <= 5 * 60 * 1000) return true;
+  return false;
 }
 
 // 測定値が「上限を記録した時点より後に始まった短い窓」のものなら、その低い使用率は反証にならない。
@@ -599,7 +607,7 @@ export function collectFindings({ home, now = new Date(), codexUsedPercent = nul
     const lastFailureTime = Math.max(...failures.map((row) => Date.parse(row.t)));
     return codexSuccessTimes.some((time) => time > lastFailureTime);
   };
-  const realEmpty = empty.filter((item) => !['infra_transient', 'launch_failed', 'auth_failed', 'model_auth_mismatch', 'preflight_blocked', 'spawn_failed', 'usage_limit', 'model_capacity', 'cooldown_skipped', 'signal_killed', 'incomplete_final_response'].includes(item.reason));
+  const realEmpty = empty.filter((item) => !['infra_transient', 'launch_failed', 'auth_failed', 'model_auth_mismatch', 'preflight_blocked', 'spawn_failed', 'usage_limit', 'model_capacity', 'cooldown_skipped', 'signal_killed', 'incomplete_final_response', 'ok', 'queued'].includes(item.reason));
   const launchFailed = empty.filter((item) => item.reason === 'launch_failed');
   const authFailed = empty.filter((item) => item.reason === 'auth_failed');
   const modelAuthMismatch = empty.filter((item) => item.reason === 'model_auth_mismatch');
