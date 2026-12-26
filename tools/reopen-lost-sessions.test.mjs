@@ -2346,10 +2346,21 @@ test('title containing 【閉じて可】 skips candidate and sets skipped.closa
   assert.equal(resultWatch.skipped.closable, 1);
 });
 
-// CI（GitHub Actions の windows runner）は対話セッションを持たず GetLastInputInfo が
-// 値を返せないため null になる。このテストは Win32 実機での Add-Type 回帰防止が目的なので CI では skip。
-test('measureUserIdleSec: Win32 実機で数値を返す（Add-Type 完全性の回帰防止）', { skip: process.platform !== 'win32' || !!process.env.CI }, () => {
-  const sec = measureUserIdleSec();
+test('measureUserIdleSec: 通常は15秒で打ち切り、タイムアウト時は測定不能を返す', () => {
+  let timeout;
+  const sec = measureUserIdleSec({ spawn: (_, __, options) => {
+    timeout = options.timeout;
+    return { error: new Error('ETIMEDOUT'), status: null };
+  } });
+  assert.equal(timeout, 15000);
+  assert.equal(sec, null);
+});
+
+test('measureUserIdleSec: Win32 実機で数値を返す（Add-Type 完全性の回帰防止）', { skip: process.platform !== 'win32' }, () => {
+  // CI の並列実行時は PowerShell 起動と Add-Type に余裕を持たせる。実際のスクリプトと判定は共通。
+  const sec = measureUserIdleSec(process.env.CI ? {
+    spawn: (cmd, args, options) => spawnSync(cmd, args, { ...options, timeout: 60000 }),
+  } : {});
   assert.ok(Number.isInteger(sec), `measureUserIdleSec() returned non-integer: ${sec}`);
   assert.ok(sec >= 0, `measureUserIdleSec() returned negative: ${sec}`);
 });
