@@ -10,10 +10,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
+let romajiNamesCache = null;
 
 // ── 置き換え ──
 // \b は CJK 文字では機能しないため、日本語パターンには使わない
@@ -154,7 +156,25 @@ export function loadNames(repoRoot) {
     }
   }
 
+  // 3. 公開しない名前の一覧（リポジトリの外。名簿から名前を抜いたあとも検査が効くように）
+  for (const n of readPrivateNames().names) addName(n, names);
+
   return [...names];
+}
+
+// 公開リポジトリに置かない名前の一覧を読む。
+// 既定: ~/.claude/private/public-text-names.json（{ "names": [漢字・かなの名前], "romaji": [ローマ字名] }）
+// 環境変数 PUBLIC_TEXT_PRIVATE_NAMES でファイルを差し替えられる。無ければ空。
+export function readPrivateNames() {
+  const file = process.env.PUBLIC_TEXT_PRIVATE_NAMES
+    || path.join(os.homedir(), '.claude', 'private', 'public-text-names.json');
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const pick = (a) => (Array.isArray(a) ? a.filter(x => typeof x === 'string' && x.trim()) : []);
+    return { names: pick(data.names), romaji: pick(data.romaji).map(x => x.trim().toLowerCase()) };
+  } catch {
+    return { names: [], romaji: [] };
+  }
 }
 
 function addName(str, set) {
@@ -182,14 +202,84 @@ function addNameImpl(name, set) {
   if (noSpace !== name && noSpace.length >= 2) {
     set.add(noSpace);
   }
+  // 漢字3〜4文字の氏名は、名字だけ（先頭2文字）の書き方も止める（例「佐藤に確認」）。
+  // 2026-12-26 一般化の監査で、氏名は止まるのに名字だけが残る漏れが見つかったため。
+  const surnameExcluded = new Set(['東邦']); // 自社グループ名
+  if (/^[\u4E00-\u9FFF]{3,4}$/.test(noSpace)) {
+    const surname = noSpace.slice(0, 2);
+    if (!surnameExcluded.has(surname)) set.add(surname);
+  }
+}
+
+// ── ローマ字名（社内アドレスの@の前）を config JSON から読み込む ──
+// config/ の直下の *.json をすべて文字列として読み、
+// `<英字で始まる3文字以上の英数字・.・_・->@orgiast.jp` の@の前を集める（重複なし）。
+// 次の役割用・代表用の語は除く: kim, info, saiyo, keiri, keiri2, seisaku-team, eigyou, support, admin, noreply, no-reply
+export function loadRomajiNames(repoRoot) {
+  const names = new Set();
+  const configDir = path.join(repoRoot, 'config');
+  if (!fs.existsSync(configDir)) return [];
+
+  const excluded = new Set(['kim', 'info', 'saiyo', 'keiri', 'keiri2', 'seisaku-team', 'eigyou', 'support', 'admin', 'noreply', 'no-reply']);
+  const emailPattern = /([a-zA-Z][a-zA-Z0-9._-]{2,})@orgiast\.jp/g;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(configDir);
+  } catch {
+    return [];
+  }
+
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    const filePath = path.join(configDir, entry);
+    let content;
+    try {
+      content = fs.readFileSync(filePath, 'utf-8');
+    } catch {
+      continue;
+    }
+    emailPattern.lastIndex = 0;
+    let m;
+    while ((m = emailPattern.exec(content)) !== null) {
+      const local = m[1].toLowerCase();
+      if (!excluded.has(local)) {
+        names.add(local);
+      }
+    }
+  }
+
+  // 名簿の英字表記（例「Taro Yamada」「Yamada.T」）の4文字以上の語もローマ字名にする
+  try {
+    const staff = JSON.parse(fs.readFileSync(path.join(configDir, 'staff-locations.json'), 'utf-8'));
+    for (const p of staff.people || []) {
+      for (const n of p.names || []) {
+        if (typeof n !== 'string' || !/^[\x20-\x7E]+$/.test(n)) continue;
+        for (const w of n.toLowerCase().split(/[^a-z]+/)) if (w.length >= 4 && !excluded.has(w)) names.add(w);
+      }
+    }
+  } catch {
+    // 読めなければ飛ばす
+  }
+
+  // 公開しない名前の一覧のローマ字名
+  for (const r of readPrivateNames().romaji) if (!excluded.has(r)) names.add(r);
+
+  return [...names];
 }
 
 // ── 新API: 公開テキスト検査 ──
-// checkPublicText(text, { names = [] })
+// checkPublicText(text, { names = [], romajiNames })
 //   → { text: 置き換え後の文字列, hits: [{ kind, match, index }] }
 //   置き換えたものは hits に入れない。
 //   names: loadNames で取得した人名配列
-export function checkPublicText(text, { names = [] } = {}) {
+//   romajiNames: loadRomajiNames で取得したローマ字名配列。
+//     渡されなかったときは、モジュールのあるリポジトリの config から自動読込（1回キャッシュ）。
+export function checkPublicText(text, { names = [], romajiNames } = {}) {
+  // romajiNames が渡されなかったら自動読込
+  if (romajiNames === undefined) {
+    romajiNames = romajiNamesCache ?? (romajiNamesCache = loadRomajiNames(REPO_ROOT));
+  }
   // 1. 置き換えを先に適用
   let replacedText = text;
   for (const r of REPLACEMENTS) {
@@ -197,6 +287,7 @@ export function checkPublicText(text, { names = [] } = {}) {
   }
 
   const hits = [];
+  const emailRanges = [];
   const lines = replacedText.split('\n');
 
   // 2. パターン検査
@@ -230,11 +321,15 @@ export function checkPublicText(text, { names = [] } = {}) {
           if (/オージャスト|Orgiast/i.test(match)) continue;
         }
 
+        const idx = m.index + (lineIdx > 0 ? lines.slice(0, lineIdx).join('\n').length + 1 : 0);
         hits.push({
           kind: p.kind,
           match: match.length > 50 ? match.slice(0, 50) + '...' : match,
-          index: m.index + (lineIdx > 0 ? lines.slice(0, lineIdx).join('\n').length + 1 : 0),
+          index: idx,
         });
+        if (p.kind === 'email') {
+          emailRanges.push({ start: idx, end: idx + match.length - 1 });
+        }
       }
     }
 
@@ -337,6 +432,42 @@ export function checkPublicText(text, { names = [] } = {}) {
             kind: 'person',
             match: m[0],
             index: m.index + (lineIdx > 0 ? lines.slice(0, lineIdx).join('\n').length + 1 : 0),
+          });
+        }
+      }
+    }
+  }
+
+  // 5. ローマ字名（person）の検査 — 社内アドレスの@の前の語
+  if (romajiNames.length > 0) {
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      const line = lines[lineIdx];
+      for (const rn of romajiNames) {
+        if (rn.length < 2) continue;
+        const escaped = rn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const rnRegex = new RegExp(escaped, 'gi');
+        let m;
+        while ((m = rnRegex.exec(line)) !== null) {
+          const matchStr = m[0];
+          // 置き換え後の「代表」は飛ばす
+          if (matchStr === '代表') continue;
+          if (isAllowed(matchStr, line)) continue;
+
+          // 前後が英字でないこと（大文字小文字区別しない）
+          const before = line[m.index - 1];
+          const after = line[m.index + matchStr.length];
+          if (before && /[a-zA-Z]/.test(before)) continue;
+          if (after && /[a-zA-Z]/.test(after)) continue;
+
+          // メールアドレスの範囲（email hit）と重なる位置は飛ばす
+          const pos = m.index + (lineIdx > 0 ? lines.slice(0, lineIdx).join('\n').length + 1 : 0);
+          const inEmail = emailRanges.some(r => pos >= r.start && pos <= r.end);
+          if (inEmail) continue;
+
+          hits.push({
+            kind: 'person',
+            match: matchStr,
+            index: pos,
           });
         }
       }
