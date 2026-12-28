@@ -14,7 +14,8 @@ import { afterSendCleanup } from './send-consistency-check.mjs';
 import { addItem } from './kim-inbox.mjs';
 import { localIndex } from './reopen-lost-sessions.mjs';
 import { unusedStandby, stripId } from './mobile-standby-status.mjs';
-import { sessions, byRemoteId, pendingPath, readRows, writeJson, uuid, liveSessionIds } from './lib/rc-sessions.mjs';
+import { sessions, byRemoteId, pendingPath, readRows, writeJson, uuid, liveSessionIds,
+  awaitingConnection, resumedSession, sessionFiles, launchedRecord } from './lib/rc-sessions.mjs';
 
 const minute = 60000;
 const source = 'rc-stall-relay';
@@ -84,7 +85,7 @@ async function candidates(rows,base,now,index,signal) {
 
 export async function run(opts={}) {
   const {home=homedir(),pc=pcNumber(),now=Date.now,thresholdMinutes=10,dryRun=false,
-    api=sessions,index=projectIndex,processes=liveSessionIds,online=available,kim=addItem,print=console.log,
+    api=sessions,index=projectIndex,processes=liveSessionIds,records=sessionFiles,online=available,kim=addItem,print=console.log,
     chatID=config.relayChat,check=preflight,send=sendMessage,read=listMessages,cleanup=afterSendCleanup}=opts;
   if (pc!=='000') return 0;
   const base=join(home,'.claude'), pending=pendingPath(home);
@@ -128,13 +129,63 @@ export async function run(opts={}) {
     }
     signal.throwIfAborted();
     const active=[];
+    const found=rows && await candidates(rows,base,time,index,signal);
+    const live=found && [...found.values()].some(item=>!item.connected) ? await processes(signal) : null;
+    signal.throwIfAborted();
+    const list=readRows(pending);
+    const recovered=state.recovered??={};
+    const waiting=new Set();
+    const lookupDeadline=Date.now()+10000;
+    const connected=rc=>rows?.get(stripId(rc))?.connection_status==='connected';
+    let changed=false, files;
+    for (const row of list) {
+      const p=pcs[row.id];
+      if (!rows || row.resolvedAt || !['fixed','launched'].includes(row.result) ||
+          !p || p.rcId!==row.rcId || row.disconnectedSince!==iso(p.since)) continue;
+      let bridge;
+      if (!connected(row.rcId)) {
+        if (row.resumedRcId && connected(row.resumedRcId)) bridge=row.resumedRcId;
+        else if (uuid.test(row.resumedAs) || /^[\da-f]{8}$/i.test(row.resumedAs)) {
+          const actual=await resumedSession(home,row.cwd??'',row.resumedAs.toLowerCase(),lookupDeadline,connected);
+          signal.throwIfAborted();
+          bridge=actual.bridges.find(connected);
+          if (bridge) row.resumedAs=actual.id;
+        }
+        // 起動時に記録が間に合わなかった確認待ちは、作業場所と起動時刻で複製先を探す（他の行が使った会話は除く）。
+        if (!bridge && row.result==='launched') {
+          files??=await Promise.resolve().then(()=>records(home,signal)).catch(()=>[]);
+          if (!Array.isArray(files)) files=[];
+          const claimed=new Set(list.filter(r=>r!==row && r.resumedAs).map(r=>String(r.resumedAs).toLowerCase()));
+          const found=launchedRecord(files.filter(r=>!claimed.has(String(r?.sessionId).toLowerCase())),row);
+          if (found && connected(found.bridgeSessionId)) {
+            bridge=found.bridgeSessionId;
+            row.resumedAs=found.sessionId.toLowerCase();
+          }
+        }
+        if (!bridge) {
+          if (awaitingConnection(row,time)) waiting.add(row.id);
+          continue;
+        }
+        row.resumedRcId=bridge;
+      }
+      event('復旧 '+row.id.slice(-8));
+      recovered[row.id]=row.rcId;
+      delete pcs[row.id];
+      if (!row.resolvedAt) {
+        row.resolvedAt=iso(time);
+        changed=true;
+      }
+    }
     if (rows) {
       state.errors=0;
       state.lastOk=time;
-      const found=await candidates(rows,base,time,index,signal);
+      // 複製後も元の切断はAPIに残る。元RCの再接続を観測したら次の切断を拾う。
+      for (const [id,rcId] of Object.entries(recovered)) {
+        const remote=rows.get(stripId(rcId));
+        if (remote?.connection_status==='connected' || remote?.status==='archived') delete recovered[id];
+        else if (found.get(id)?.rcId===rcId) found.delete(id);
+      }
       if ([...found.values()].some(item=>!item.connected)) {
-        const live=await processes(signal);
-        signal.throwIfAborted();
         for (const [id,item] of found) {
           if (item.connected) continue;
           const running=live?.has(id.toLowerCase());
@@ -146,6 +197,8 @@ export async function run(opts={}) {
         }
       }
       for (const [id,p] of Object.entries(pcs)) {
+        // 起動直後はプロセスだけが先に現れる。候補から外れても確認待ちを消さない。
+        if (waiting.has(id) && !found.has(id)) continue;
         if (id==='api' || !found.has(id) || found.get(id).connected || found.get(id).rcId!==p.rcId) {
           if (id==='api' || found.get(id)?.connected || rows.get(stripId(p.rcId))?.connection_status==='connected')
             event('復旧 '+id.slice(-8));
@@ -156,11 +209,9 @@ export async function run(opts={}) {
         if (item.connected) continue;
         const p=pcs[item.id]??={since:time,relayCount:0};
         Object.assign(p,item);
-        if (time-p.since>=thresholdMinutes*minute) active.push(p);
+        if (!waiting.has(item.id) && time-p.since>=thresholdMinutes*minute) active.push(p);
       }
       if (!dryRun) {
-        const list=readRows(pending);
-        let changed=false;
         for (const row of list) {
           if (!row.resolvedAt && (!pcs[row.id] || pcs[row.id].rcId!==row.rcId)) {
             row.resolvedAt=iso(time);
@@ -174,9 +225,9 @@ export async function run(opts={}) {
           list.push({id,rcId,cwd,title,disconnectedSince:iso(since),createdAt:iso(time)});
           changed=true;
         }
-        if (changed) writeJson(pending,list);
       }
     } else if (state.errors>=3) active.push(pcs.api);
+    if (changed && !dryRun) writeJson(pending,list);
     save();
     await alert(Object.values(pcs).filter(p=>p.firstRelayAt!=null && time-p.firstRelayAt>=30*minute),
       '初回の復旧依頼から30分以上経過し、復旧を確認できていません。');
