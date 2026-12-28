@@ -1,6 +1,6 @@
 export const GATE_CONTRACT = {"name": "deferral-wait-gate", "remedies": [{"kind": "repo-file", "ref": "tools/gate-remedies.md", "section": "deferral-wait-gate"}]};
 
-import { detect } from './permanent-fix-deferral-scan.mjs';
+import { PATTERNS } from './permanent-fix-deferral-scan.mjs';
 import { findScheduleDeferral } from './lib/schedule-deferral.mjs';
 
 // 「完了を待つ」と「その完了後にやる作業」が近接しているときだけ、ターンを閉じる先送りと判定する。
@@ -159,8 +159,8 @@ export function judge(text) {
     return { decision: 'block', code: 'DEFERRAL-WAIT', reason: SESSION_CLOSE_WAIT_REPLY_REASON };
   }
   const waits = [];
-  const literal = detect(prose).find(result => result.pattern === 'W');
-  if (literal) waits.push(literal.match);
+  const literal = PATTERNS.W.find(prose, { includeDelegatedWaits: true });
+  if (literal) waits.push(literal);
   for (const match of prose.matchAll(AGENT_RUNNING)) {
     if (!inAuditQuote(prose, match.index)) waits.push(match);
   }

@@ -108,6 +108,13 @@ for (const [index, text] of ARRIVAL_WAIT_PASS.entries()) {
   test(`期限あり到着待ち・引用は pass する ${index + 1}`, () => assert.deepEqual(judge(text), { decision: 'pass' }));
 }
 
+test('委譲の進捗だけなら通し、通知後に検証を先送りする場合は止める', () => {
+  for (const status of ['Codex の完了待ちです。', 'バックグラウンドで実行中です。完了を待っています。']) {
+    assert.equal(judge(status).decision, 'pass', status);
+    assert.equal(judge(status + '完了報告が届いたら検証します。').decision, 'block', status);
+  }
+});
+
 const negatives = [
   '完了を待たずに、当ターン内で実装・テスト・配備まで終えました。',
   '作業はすべて完了しました。テストは全件 PASS、本番反映済みです。',
