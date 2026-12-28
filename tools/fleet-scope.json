@@ -2148,6 +2148,12 @@
       "reason": "drive-auth が読む制作チーム Gmail トークンリレーの実行時 import 依存"
     },
     {
+      "path": "tools/lib/fleet-directives-drive.mjs",
+      "scope": "fleet",
+      "step": "task:fleet-mail",
+      "reason": "fleet-agent が非公開の Drive から全PC向け指示を読むための実行時依存"
+    },
+    {
       "path": "tools/lib/drive-auth.mjs",
       "scope": "fleet",
       "step": "task:fleet-mail",
