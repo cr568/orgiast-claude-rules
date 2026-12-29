@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runProbe, laneDoctorQuick, laneDoctorProbe, atomicJson, notificationText, freshProbe, summarize, needsNativeCodexProbe, nativeWriteProbeArgs, nativeWriteProbeResult, directGeminiCliState, shouldSkipLiveProbe, billingProbeStopped } from './lane-doctor.mjs';
+import { checkWslStatus, runProbe, laneDoctorQuick, laneDoctorProbe, atomicJson, notificationText, freshProbe, summarize, needsNativeCodexProbe, nativeWriteProbeArgs, nativeWriteProbeResult, directGeminiCliState, shouldSkipLiveProbe, billingProbeStopped } from './lane-doctor.mjs';
 import { pendingRepairs } from './lib/lane-repair-state.mjs';
 import { restoreExpiredDisabledLanes } from './lib/lane-disabled.mjs';
 import { classifyTaskKind } from './lib/task-kind.mjs';
@@ -147,6 +147,37 @@ test('a fresh failed Codex probe is re-measured instead of being reused',async t
   const probe=async()=>({code:0,text:'PONG'});
   const r=await laneDoctorProbe({home:h,now,probe,notify:async()=>({delivered:'dm'}),listWsl:async()=>'Ubuntu'});
   assert.equal(r.lanes.codex.alive,true);
+});
+test('wsl --status はタイムアウトと即時エラーを区別する', async () => {
+  for (const [error, timedOut] of [[null, false], [{ code: 'ENOENT' }, false], [{ signal: 'SIGTERM' }, false], [{ killed: true, signal: 'SIGKILL' }, true], [{ code: 'ETIMEDOUT' }, true]]) {
+    const result = await checkWslStatus({ execFileImpl(command, args, options, done) {
+      assert.equal(command, 'wsl');
+      assert.deepEqual(args, ['--status']);
+      assert.equal(options.timeout, 20_000);
+      assert.equal(options.killSignal, 'SIGKILL');
+      done(error);
+    } });
+    assert.equal(result.timedOut, timedOut);
+  }
+});
+test('Codex probe 失敗時に WSL が無応答なら physical_operation に分類する', async t => {
+  const h = fixture(t); let checks = 0;
+  const r = await laneDoctorProbe({ home: h, now, platform: 'win32', providers: ['codex'], listWsl: () => 'Ubuntu',
+    probe: async () => ({ code: 1, text: '' }), runWsl: () => ({ status: 0 }), wslStatusCheck: async () => { checks++; return { responsive: false, timedOut: true }; }, notify: async () => ({ delivered: 'test' }) });
+  assert.equal(checks, 1);
+  assert.equal(r.lanes.codex.reason, 'dead:physical_operation');
+  assert.match(r.lanes.codex.error, /WSL.*無応答.*PC 再起動.*WslService 再起動/);
+  assert.equal(r.lanes.codex.probeEvidence, r.lanes.codex.error);
+  assert.ok(r.deadNeedsUser.some(item => item.provider === 'codex' && item.reason === 'dead:physical_operation'));
+  assert.match(notificationText(r.deadNeedsUser.find(item => item.provider === 'codex'), h), /原因: WSL が無応答/);
+});
+test('Codex probe 失敗時に WSL が応答すれば probe_failed のままにする', async t => {
+  const h = fixture(t); let checks = 0;
+  const r = await laneDoctorProbe({ home: h, now, platform: 'win32', providers: ['codex'], listWsl: () => 'Ubuntu',
+    probe: async () => ({ code: 1, text: 'codex failed' }), wslStatusCheck: async () => { checks++; return { responsive: true, timedOut: false }; }, notify: async () => ({ delivered: 'test' }) });
+  assert.equal(checks, 1);
+  assert.equal(r.lanes.codex.reason, 'probe_failed');
+  assert.equal(r.lanes.codex.probeEvidence, 'exit 1');
 });
 test('notification reports key owner only from comments',t=>{const h=fixture(t);fs.appendFileSync(path.join(h,'.claude/gemini.env'),'# owner: owner@example.com\n');const text=notificationText({provider:'gemini',reason:'dead:payment_required'},h);assert.match(text,/owner@example.com/);assert.ok(!text.includes('test-fixture'));});
 test('successful probe supersedes older limit history; expired cooldown becomes recheckable',t=>{
@@ -333,7 +364,7 @@ test('WSL 列挙成功でも空の Codex probe と verbose 列挙タイムアウ
 test('空の Codex probe でも verbose 列挙成功なら probe_failed のまま', async t => {
   const h = fixture(t); let calls = 0;
   const r = await laneDoctorProbe({ home:h, now, platform:'win32', providers:['codex'], listWsl:()=>'Ubuntu',
-    probe:async()=>({code:1,text:''}), runWsl:async()=>{ calls++; return {status:0,stdout:'Ubuntu'}; },
+    probe:async()=>({code:1,text:''}), runWsl:async()=>{ calls++; return {status:0,stdout:'Ubuntu'}; }, wslStatusCheck:async()=>({responsive:true,timedOut:false}),
     notify:async()=>({delivered:'dm'}) });
   assert.equal(calls, 1);
   assert.equal(r.lanes.codex.reason, 'probe_failed');

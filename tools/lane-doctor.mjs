@@ -75,6 +75,8 @@ export function atomicJson(file, value) {
   finally { try { fs.unlinkSync(tmp); } catch {} }
 }
 const MAX_HISTORY_RESET_MS = 7 * 86400_000;
+export const WSL_STATUS_TIMEOUT_MS = 20_000;
+const WSL_STATUS_CHECK = 'wsl --status で WSL サービスの生存確認';
 const time = v => typeof v === 'number' ? v : Date.parse(v);
 export const freshProbe = (v, now = Date.now()) => Number.isFinite(time(v)) && now - time(v) >= 0 && now - time(v) < 30 * 60_000;
 // Migrate successful probes written before lastProbeOkAt was introduced.
@@ -337,12 +339,19 @@ export function runProbe(provider, { home, timeoutMs, dryRun = false, probeAutoD
   const env = { ...baseEnv, ORGIAST_HOME: home, ...(process.env.ORGIAST_LANE_WATCH === '1' && !process.env.ORGIAST_JOB ? { ORGIAST_JOB: 'bg:lane-watch' } : {}), ORGIAST_LLM_CATEGORY: provider === 'grok' ? 'x_research' : 'health_probe', ORGIAST_CALLER: 'lane-doctor.mjs', ORGIAST_HEALTH_PROBE_CYCLE: '1', CODEX_DO_CHEAP_FIRST: '0', ORGIAST_LANE_DOCTOR_PROBE_PROVIDER: probeAutoDisabled ? provider : '', ...(provider === 'codex' ? { CODEX_DO_SKIP_CURSOR_AGENT: '1' } : {}) };
   return new Promise(resolve => execFileImpl(process.execPath, args, { cwd: repo, env, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, windowsHide: true }, (e, stdout, stderr) => resolve({ code: e ? e.code || 1 : 0, text: redactAll(`${stdout}\n${stderr}`) })));
 }
+export function checkWslStatus({ timeoutMs = WSL_STATUS_TIMEOUT_MS, execFileImpl = execFile } = {}) {
+  return new Promise(resolve => execFileImpl('wsl', ['--status'], { timeout: timeoutMs, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 64 * 1024 }, e => {
+    const timedOut = e?.code === 'ETIMEDOUT' || (e?.killed === true && e.signal === 'SIGKILL');
+    resolve({ responsive: !timedOut, timedOut });
+  }));
+}
 export function notificationText(item, home) {
   if (item.reason === 'keyserve_unenrolled') {
     const hostname = os.hostname(), pc = validKeyservePcId(hostname) ? hostname : 'PC名要指定', user = os.userInfo().username;
     return `${hostname}（OSユーザー: ${user}）は keyserve 未登録のため安価AIレーンの鍵を取得できません。Claude が kim-PC 側で登録コマンドを発行します。対象PCでその1行を貼り付けて承認すると、Claude が復旧確認まで行います。`;
   }
   if (item.reason === 'billing' && item.provider !== 'gemini') return `${os.hostname()} の ${item.provider} が残高不足(402)。まず無料枠・既存契約内の他AIレーンを実測し、使える経路へ切り替えます。追加費用案は代替不可の証拠と比較表がある場合だけ最後に提示します`;
+  if (item.tried === WSL_STATUS_CHECK) return `${item.provider} が停止しています（原因: WSL が無応答）。確認内容: ${item.tried}。残る操作: ${item.fix}`;
   if (item.tried) return `${item.provider} が停止しています（原因: WSL ディストリ不在・ネイティブ書き込み probe 失敗）。試した修復: ${item.tried}。残る操作: ${item.fix}`;
   if (item.provider === 'gemini') {
     let owner = '';
@@ -385,7 +394,7 @@ export function shouldSkipLiveProbe(state = {}, now = Date.now()) {
   const cooldownMs = reason === 'quota_wait' ? 6 * 60 * 60 * 1000 : 60 * 60 * 1000;
   return Number.isFinite(last) && last > 0 && now - last < cooldownMs;
 }
-export async function laneDoctorProbe({ home = laneHome(), now = Date.now(), probe = runProbe, notify = notifyKim, budgetMs = 90_000, platform = process.platform, listWsl = listWslDistros, nativeWriteProbe = runNativeWriteProbe, nativeTimeoutMs = NATIVE_WRITE_PROBE_TIMEOUT_MS, spawnImpl = spawnSync, runWsl = spawnSync, providers = [], probeRetries = 1, probeRecheck = false, billingStopPolicy = billingPolicy() } = {}) {
+export async function laneDoctorProbe({ home = laneHome(), now = Date.now(), probe = runProbe, notify = notifyKim, budgetMs = 90_000, platform = process.platform, listWsl = listWslDistros, wslStatusCheck = checkWslStatus, nativeWriteProbe = runNativeWriteProbe, nativeTimeoutMs = NATIVE_WRITE_PROBE_TIMEOUT_MS, spawnImpl = spawnSync, runWsl = spawnSync, providers = [], probeRetries = 1, probeRecheck = false, billingStopPolicy = billingPolicy() } = {}) {
   const started = Date.now(), dir = path.join(home, '.claude');
   const health = laneDoctorQuick({ home, now, save: false, billingStopPolicy, platform, spawnImpl });
   const previous = readJson(path.join(dir, 'lane-health.json'));
@@ -531,6 +540,13 @@ export async function laneDoctorProbe({ home = laneHome(), now = Date.now(), pro
         userFix: '管理者 PowerShell で LxssManager サービスを開始するか、wsl.exe --install --no-distribution を実行して Windows を再起動する。'
       });
       if (health.lanes[p].reason === 'probe_failed' && missingKeyPattern.test(text)) health.lanes[p].reason = 'missing_key';
+      if (p === 'codex' && platform === 'win32' && !result.nativeRepair && health.lanes[p].reason === 'probe_failed') {
+        const wsl = await wslStatusCheck({ timeoutMs: WSL_STATUS_TIMEOUT_MS });
+        if (wsl.timedOut || !wsl.responsive) {
+          const message = `WSL が ${Math.ceil(WSL_STATUS_TIMEOUT_MS / 1000)} 秒間無応答です。PC 再起動または WslService 再起動が必要です。`;
+          Object.assign(health.lanes[p], { reason: 'dead:physical_operation', error: message, probeEvidence: message, tried: WSL_STATUS_CHECK, userFix: 'PC を再起動するか、管理者権限で WslService を再起動する。' });
+        }
+      }
       if (deferred && cooldown[p]?.until) health.lanes[p].until = cooldown[p].until;
       if (limited && !payment) { const daily = isDailyQuotaResponse(429, text); const until = daily ? nextUtcMidnight(new Date(now)) : providerResetUntil(text, now); cooldown[p] = { until, at: now, reason: daily ? 'daily_limit' : 'lane_doctor_usage_limit' }; cooldownChanged = true; health.lanes[p].until = until; }
       if (autoProbes.has(p) && (payment || limited)) {
